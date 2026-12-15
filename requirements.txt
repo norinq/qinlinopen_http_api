@@ -1,0 +1,4 @@
+# No third-party Python packages are required.
+# Runtime: Python >= 3.9 (standard library only).
+# System dependency: openssl, installed separately via the OS package manager.
+# Debian / Ubuntu: sudo apt install openssl
