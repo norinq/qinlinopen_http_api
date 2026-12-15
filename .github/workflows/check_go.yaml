@@ -1,0 +1,80 @@
+name: Check
+on:
+  workflow_call:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    defaults:
+      run:
+        working-directory: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Check formatting
+        run: |
+          files=$(gofmt -l main.go internal tests)
+          if [ -n "$files" ]; then
+            echo "$files"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go test -race -shuffle=on -count=1 ./...
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: hadolint/hadolint-action@v3.3.0
+        with:
+          dockerfile: image/Dockerfile
+          failure-threshold: warning
+      - name: Validate Compose
+        run: docker compose -f docker/docker-compose-testing.yml config --quiet
+      - uses: docker/setup-buildx-action@v4
+      - name: Build all targets without publishing
+        uses: docker/build-push-action@v7
+        with:
+          context: ./image
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Load native image for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: ./image
+          platforms: linux/amd64
+          load: true
+          tags: qinlin:ci
+      - name: Check container startup with an expired test session
+        run: |
+          session="$RUNNER_TEMP/session.json"
+          printf '%s\n' '{"deviceId":"test","sessionId":"test","expireTime_ms":1}' > "$session"
+          chmod 644 "$session"
+          token=$(docker run --rm --read-only \
+            --mount "type=bind,src=$session,dst=/app/session.json,readonly" qinlin:ci -print-api-token)
+          [[ "$token" =~ ^[0-9a-f]{64}$ ]]
+          echo "::add-mask::$token"
+          docker run -d --name qinlin-ci --read-only \
+            -p 127.0.0.1:8080:8080 \
+            --mount "type=bind,src=$session,dst=/app/session.json,readonly" qinlin:ci
+          trap 'docker logs qinlin-ci; docker stop -t 30 qinlin-ci' EXIT
+          curl -sS --retry 5 --retry-connrefused --max-time 5 -o /dev/null http://127.0.0.1:8080/doors
+          status=$(curl -sS --max-time 5 \
+            -o "$RUNNER_TEMP/response.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $token" http://127.0.0.1:8080/doors)
+          test "$status" = 502
+          jq -e '.error == "session_expired"' "$RUNNER_TEMP/response.json"

@@ -1,0 +1,10 @@
+*
+!go.mod
+!main.go
+!internal/
+!internal/**
+!tests/
+tests/*
+!tests/integration/
+tests/integration/*
+!tests/integration/*_test.go

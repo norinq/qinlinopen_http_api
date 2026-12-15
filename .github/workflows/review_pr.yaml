@@ -1,0 +1,21 @@
+name: Review
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check workflow syntax
+        uses: docker://rhysd/actionlint:1.7.9
+        with:
+          args: -color
+      - name: Check whitespace
+        run: git diff-tree --check HEAD^ HEAD

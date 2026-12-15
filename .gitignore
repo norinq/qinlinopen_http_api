@@ -1,0 +1,8 @@
+session.json
+.session-*
+/qinlinopen_http_api
+/image/qinlinopen_http_api
+
+# codex
+AGENTS.md
+AGENTS_LOCAL.md

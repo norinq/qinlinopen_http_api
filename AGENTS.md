@@ -1,0 +1,1 @@
+- 将./docs/common/AGENTS_CN.md翻译并替换此文件
