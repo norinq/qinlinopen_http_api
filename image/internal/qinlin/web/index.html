@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>亲邻门禁</title>
+<link rel="stylesheet" href="/assets/login.css">
+<script defer src="/assets/login.js?v=5"></script>
+</head>
+<body>
+<main>
+<header>
+<svg viewBox="0 0 440 174" aria-hidden="true" class="sky">
+<circle cx="330" cy="64" r="34" fill="#ffca7c"/>
+<path fill="#bce0d2" d="M0 120Q73 73 155 120T330 94Q402 60 440 74V174H0Z"/>
+<path fill="#91c9b5" d="M0 123Q68 101 150 134T327 110Q406 79 440 106V174H0Z"/>
+<path fill="#fffaf0" d="M185 143V83L218 61V143M233 149V66L281 35V149M310 149V105L348 82V149"/>
+<path fill="#65a997" d="M218 61L239 74V143H218M281 35L310 55V148H281M348 82L368 94V145H348"/>
+<path stroke="#207968" stroke-width="6" stroke-dasharray="9 7" d="M200 91v46M210 91v46M248 74v60M264 74v60M325 110v29M337 110v29"/>
+<path fill="#488e77" d="M0 126Q88 112 187 139T440 114V174H0Z"/>
+<g fill="#196858">
+<ellipse cx="166" cy="124" rx="15" ry="31"/><ellipse cx="380" cy="121" rx="13" ry="40"/><ellipse cx="404" cy="130" rx="15" ry="29"/>
+<path d="M0 139Q60 133 143 146T324 151Q412 133 440 138V174H0Z"/>
+</g>
+<path fill="#fff1cc" d="M250 140H263Q320 147 293 157T327 174H224Q201 167 256 158T250 140"/>
+<path fill="none" stroke="#196858" stroke-width="2" stroke-linecap="round" d="M184 36q5 0 9 5q3-6 9-6M213 19q4 0 7 4q3-5 7-5"/>
+</svg>
+<div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 28V13L16 4l12 9v15h-8V16h-8v12Z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/></svg>亲邻门禁</div>
+</header>
+<section>
+<h1 id="title">正在检查登录状态</h1>
+<p id="hint"></p>
+<form id="login" hidden>
+<label for="phone">手机号码</label>
+<input id="phone" type="tel" inputmode="numeric" autocomplete="tel-national" maxlength="11" pattern="1[0-9]{10}" placeholder="请输入 11 位手机号" required>
+<label for="code">短信验证码</label>
+<div class="pair"><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" pattern="[0-9]{4,8}" placeholder="请输入验证码" required>
+<button id="send" type="button">获取验证码</button></div>
+<button class="primary">登录</button>
+</form>
+<form id="unlock" hidden>
+<label for="token">API 令牌</label>
+<input id="token" type="password" autocomplete="off" required placeholder="请输入当前服务的 API 令牌">
+<button class="primary">验证并进入</button>
+</form>
+<div id="panel" hidden>
+<label for="doors">选择门禁</label>
+<select id="doors"></select>
+<button class="primary" id="open" disabled>开门</button>
+<div class="actions"><button id="refresh">刷新列表</button><button id="logout">退出登录</button></div>
+</div>
+<p id="message" role="status" aria-live="polite"></p>
+<button id="retry" hidden>重新加载</button>
+<noscript>请启用 JavaScript 后重新加载。</noscript>
+</section>
+</main>
+</body>
+</html>

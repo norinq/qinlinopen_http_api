@@ -61,6 +61,28 @@ func TestDefaultToken(t *testing.T) {
 	}
 }
 
+func TestConfigDir(t *testing.T) {
+	dir, bin := buildService(t)
+	work := filepath.Join(dir, "image")
+	config := filepath.Join(dir, "config")
+	for _, path := range []string{work, config} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(config, "session.json"), []byte(`{"deviceId":"test","sessionId":"test"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"../config", config} {
+		cmd := exec.Command(bin, "-config", path, "-print-api-token")
+		cmd.Dir = work
+		cmd.Env = []string{"QINLIN_API_TOKEN=test"}
+		if out, err := cmd.Output(); err != nil || string(out) != "test\n" {
+			t.Fatalf("config %q: failed to load session: %v", path, err)
+		}
+	}
+}
+
 func TestShutdown(t *testing.T) {
 	dir, bin := buildService(t)
 	if err := os.WriteFile(filepath.Join(dir, "session.json"), []byte(`{"deviceId":"test","sessionId":"test"}`), 0600); err != nil {
@@ -79,7 +101,7 @@ func TestShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	line, err := bufio.NewReader(stdout).ReadString('\n')
-	if err != nil || !strings.Contains(line, "127.0.0.1:0") {
+	if err != nil || !strings.Contains(line, "127.0.0.1:") || strings.Contains(line, "127.0.0.1:0") {
 		cancel()
 		cmd.Wait()
 		t.Fatal(line, err)

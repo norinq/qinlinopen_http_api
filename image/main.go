@@ -5,14 +5,15 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -32,20 +33,24 @@ func apiToken(sessionID string) string {
 
 func main() {
 	log.SetOutput(os.Stdout)
+	configDir := flag.String("config", ".", "存放 session.json 的目录")
 	printToken := flag.Bool("print-api-token", false, "输出当前 API 令牌并退出")
 	flag.Parse()
-	info, err := os.Lstat("session.json")
-	if err != nil || !info.Mode().IsRegular() {
-		log.Fatal("工作目录需要普通文件 session.json")
+	if !*printToken {
+		if err := os.MkdirAll(*configDir, 0700); err != nil {
+			log.Fatal(err)
+		}
 	}
-	b, err := os.ReadFile("session.json")
-	var session qinlin.Session
-	if err != nil || json.Unmarshal(b, &session) != nil || session.ID == "" || session.DeviceID == "" {
-		log.Fatal("session.json 无效，请提供包含 deviceId 和 sessionId 的有效会话文件")
+	sessionPath := filepath.Join(*configDir, "session.json")
+	session, err := qinlin.ReadSession(sessionPath)
+	if err != nil {
+		log.Fatal(err)
 	}
-	token := apiToken(session.ID)
 	if *printToken {
-		fmt.Println(token)
+		if session.ID == "" {
+			log.Fatal("请先登录")
+		}
+		fmt.Println(apiToken(session.ID))
 		return
 	}
 	addr := os.Getenv("QINLIN_ADDR")
@@ -54,7 +59,7 @@ func main() {
 	}
 	srv := &http.Server{
 		Addr:           addr,
-		Handler:        qinlin.NewHandler(session, token, nil),
+		Handler:        qinlin.NewWeb(sessionPath, session, apiToken, nil),
 		ReadTimeout:    5 * time.Second,
 		WriteTimeout:   30 * time.Second,
 		IdleTimeout:    60 * time.Second,
@@ -63,9 +68,13 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("亲邻 HTTP API 监听 %s", listener.Addr())
 	go func() {
-		log.Printf("亲邻 HTTP API 监听 %s", addr)
-		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal(err)
 		}
 	}()

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const base = "https://mobileapi3.qinlinkeji.com/api/"
@@ -28,12 +29,25 @@ var (
 	expired    = errors.New("session_expired")
 	failed     = errors.New("upstream_error")
 	uncertain  = errors.New("open_unconfirmed")
-	loginError = regexp.MustCompile(`(?i)未登录|未登陆|重新登[录陆]|登录.{0,8}(过期|失效|超时)|会话.{0,8}(过期|失效)|not logged|session.{0,12}(expired|invalid)`)
+	loginError = regexp.MustCompile(`(?i)未登[录陆]|(登[录陆]|会话)\s*(状态|态|信息|凭证|时间|令牌|授权)?\s*(已|已经)?\s*(过期|失效|超时)` +
+		`|not logged|session([ _-]*(id|token))?[ _-]+((has|is)[ _-]+)?(expired|invalid)\b`)
+	relogin       = regexp.MustCompile(`重新登[录陆]`)
+	expiryWarning = regexp.MustCompile(`(将|快要|未|还没)[^，。,\n]{0,12}(过期|到期|失效|超时)`)
 )
+
+func sessionExpired(message, msg string) bool {
+	if loginError.MatchString(message) || loginError.MatchString(msg) {
+		return true
+	}
+	// An expiry reminder may also ask the user to log in again.
+	return (relogin.MatchString(message) || relogin.MatchString(msg)) &&
+		!expiryWarning.MatchString(message) && !expiryWarning.MatchString(msg)
+}
 
 type Session struct {
 	DeviceID string   `json:"deviceId"`
 	ID       string   `json:"sessionId"`
+	WebID    string   `json:"webId,omitempty"`
 	Expiry   *float64 `json:"expireTime_ms"`
 }
 
@@ -108,6 +122,12 @@ func (c *client) post(ctx context.Context, endpoint string, fields map[string]an
 		return nil, failed
 	}
 	req.Header.Set("Content-Type", contentType)
+	c.headers(req)
+	return c.send(req)
+}
+
+func (c *client) headers(req *http.Request) {
+	s := c.session
 	req.Header.Set("User-Agent", "Dart/3.8 (dart:io)")
 	for key, val := range map[string]string{
 		"openid":       s.DeviceID,
@@ -118,10 +138,12 @@ func (c *client) post(ctx context.Context, endpoint string, fields map[string]an
 	} {
 		req.Header[key] = []string{val}
 	}
-	return c.send(req)
 }
 
 func (c *client) send(req *http.Request) (any, error) {
+	if req.Context().Err() != nil {
+		return nil, failed
+	}
 	res, err := c.http.Do(req)
 	if err != nil {
 		return nil, failed
@@ -145,7 +167,7 @@ func (c *client) send(req *http.Request) (any, error) {
 	code, hasCode := result["code"]
 	number, _ := code.(json.Number)
 	num, parseErr := strconv.Atoi(number.String())
-	if num == 401 || loginError.MatchString(field(result, "message")) || loginError.MatchString(field(result, "msg")) {
+	if num == 401 || sessionExpired(field(result, "message"), field(result, "msg")) {
 		return nil, expired
 	}
 	success, hasSuccess := result["success"]
@@ -162,16 +184,68 @@ func (c *client) send(req *http.Request) (any, error) {
 }
 
 func decode(b []byte) any {
-	if !json.Valid(b) {
+	if !utf8.Valid(b) {
 		return nil
 	}
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
-	var v any
-	if d.Decode(&v) != nil {
+	v, err := decodeValue(d, 0)
+	if err != nil {
+		return nil
+	}
+	if _, err = d.Token(); err != io.EOF {
 		return nil
 	}
 	return v
+}
+
+// Decoder.Decode would silently keep the last occurrence of a status or ID.
+func decodeValue(d *json.Decoder, depth int) (any, error) {
+	if depth > 128 {
+		return nil, failed
+	}
+	tok, err := d.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch tok {
+	case json.Delim('{'):
+		obj := make(map[string]any)
+		for d.More() {
+			k, err := d.Token()
+			key, ok := k.(string)
+			if err != nil || !ok {
+				return nil, failed
+			}
+			if _, duplicate := obj[key]; duplicate {
+				return nil, failed
+			}
+			value, err := decodeValue(d, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			obj[key] = value
+		}
+		if end, err := d.Token(); err != nil || end != json.Delim('}') {
+			return nil, failed
+		}
+		return obj, nil
+	case json.Delim('['):
+		var list []any
+		for d.More() {
+			item, err := decodeValue(d, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			list = append(list, item)
+		}
+		if end, err := d.Token(); err != nil || end != json.Delim(']') {
+			return nil, failed
+		}
+		return list, nil
+	default:
+		return tok, nil
+	}
 }
 
 func normalize(v any) any {
@@ -185,7 +259,7 @@ func normalize(v any) any {
 }
 
 // A valid list must contain recognized records or an explicit empty collection.
-func records(data any, key string, visit func(map[string]any)) error {
+func records(data any, key, communityID string, visit func(map[string]any)) error {
 	var walk func(any, int, bool) (bool, error)
 	walk = func(v any, depth int, collection bool) (bool, error) {
 		if depth > 64 {
@@ -193,27 +267,55 @@ func records(data any, key string, visit func(map[string]any)) error {
 		}
 		found := false
 		switch x := normalize(v).(type) {
+		case nil:
+			// A failed nested decode must not silently drop part of a list.
+			if v != nil {
+				return false, failed
+			}
 		case map[string]any:
-			if field(x, key) != "" {
+			if _, present := x[key]; present {
+				if strings.TrimSpace(field(x, key)) == "" {
+					return false, failed
+				}
 				found = true
 				visit(x)
 			}
 			for k, child := range x {
-				list := k == "rows" || k == "list" || k == "items" || k == "records" || k == "data"
+				var list bool
+				switch k {
+				case "communityId", "doorControlId", "communityName", "doorControlName", "doorName", "name":
+					// IDs and display names are scalar fields, even when they start with '['.
+					continue
+				case "rows", "list", "items", "records", "data", "groups":
+					list = true
+				case "doors":
+					list = key == "doorControlId"
+				}
 				ok, err := walk(child, depth+1, list)
 				if err != nil {
 					return false, err
 				}
 				found = found || ok
 			}
+			// Check the door and every enclosing group against the queried community.
+			if found && communityID != "" {
+				if _, present := x["communityId"]; present && field(x, "communityId") != communityID {
+					return false, failed
+				}
+			}
 		case []any:
 			found = collection && len(x) == 0
+			missing := false
 			for _, child := range x {
 				ok, err := walk(child, depth+1, collection)
 				if err != nil {
 					return false, err
 				}
+				missing = missing || !ok
 				found = found || ok
+			}
+			if missing && found {
+				return false, failed
 			}
 		}
 		if collection && !found {
@@ -276,7 +378,7 @@ func (c *client) doors(ctx context.Context) ([]Door, error) {
 		return nil, err
 	}
 	communities := map[string]string{}
-	err = records(data, "communityId", func(m map[string]any) {
+	err = records(data, "communityId", "", func(m map[string]any) {
 		if id := field(m, "communityId"); communities[id] == "" {
 			communities[id] = field(m, "communityName", "name")
 		}
@@ -301,12 +403,8 @@ func (c *client) doors(ctx context.Context) ([]Door, error) {
 		}
 		for i, id := range batch {
 			name := communities[id]
-			err = records(results[i], "doorControlId", func(m map[string]any) {
+			err = records(results[i], "doorControlId", id, func(m map[string]any) {
 				door := field(m, "doorControlId")
-				cid := field(m, "communityId")
-				if cid == "" {
-					cid = id
-				}
 				cname := field(m, "communityName")
 				if cname == "" {
 					cname = name
@@ -315,7 +413,7 @@ func (c *client) doors(ctx context.Context) ([]Door, error) {
 				if title == "" {
 					title = "门禁 " + door
 				}
-				unique[[2]string{cid, door}] = Door{cid, door, cname, title}
+				unique[[2]string{id, door}] = Door{id, door, cname, title}
 			})
 			if err != nil {
 				return nil, err

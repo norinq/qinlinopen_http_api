@@ -1,0 +1,24 @@
+services:
+  qinlin:
+    image: ghcr.io/norinq/qinlinopen_http_api:latest
+    user: "${QINLIN_UID:-65532}:${QINLIN_GID:-65532}"
+    environment:
+      QINLIN_API_TOKEN: "${QINLIN_API_TOKEN:-}"
+      QINLIN_SMS_APP_ID: "${QINLIN_SMS_APP_ID:-}"
+      QINLIN_SMS_APP_SECRET: "${QINLIN_SMS_APP_SECRET:-}"
+      QINLIN_AES_KEY: "${QINLIN_AES_KEY:-}"
+    ports:
+      - "127.0.0.1:${QINLIN_PORT:-8080}:8080"
+    working_dir: /config
+    volumes:
+      - type: bind
+        source: ../config
+        target: /config
+        read_only: false
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s

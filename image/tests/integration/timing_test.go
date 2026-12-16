@@ -125,3 +125,36 @@ func TestExpiryDuringRefresh(t *testing.T) {
 		}
 	})
 }
+
+func TestCanceledRequestDoesNotStartWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		h := offline(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			switch {
+			case strings.HasSuffix(r.URL.Path, "communityInfo"):
+				return response(`[{"communityId":"42"}]`)
+			case strings.HasSuffix(r.URL.Path, "/open"):
+				return response(`{"openDoorState":1}`)
+			default:
+				return response(`[{"doorControlId":"9007199254740993"}]`)
+			}
+		})
+		for _, warm := range []bool{false, true} {
+			if warm && call(h, "GET", "/doors", "").Code != 200 {
+				t.Fatal("cache warm-up failed")
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			r := httptest.NewRequest("POST", "/open", strings.NewReader(input)).WithContext(ctx)
+			r.Header.Set("Authorization", "Bearer secret")
+			w := httptest.NewRecorder()
+			before := calls.Load()
+			h.ServeHTTP(w, r)
+			synctest.Wait()
+			if calls.Load() != before || w.Code == 200 {
+				t.Errorf("canceled request started work, warm=%v calls=%d status=%d", warm, calls.Load()-before, w.Code)
+			}
+		}
+	})
+}

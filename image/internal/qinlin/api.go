@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -22,8 +23,9 @@ type api struct {
 }
 
 type refresh struct {
-	done chan struct{}
-	err  error
+	done   chan struct{}
+	cancel context.CancelFunc
+	err    error
 }
 
 type requestLog struct {
@@ -40,6 +42,11 @@ func (w *requestLog) WriteHeader(status int) {
 func (w *requestLog) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func NewHandler(session Session, token string, transport http.RoundTripper) http.Handler {
+	_, h := newAPI(session, token, transport)
+	return h
+}
+
+func newAPI(session Session, token string, transport http.RoundTripper) (*api, http.Handler) {
 	a := &api{client: client{session, &http.Client{
 		Transport: transport, Timeout: 15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -47,7 +54,7 @@ func NewHandler(session Session, token string, transport http.RoundTripper) http
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /doors", a.list)
 	mux.HandleFunc("POST /open", a.open)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		record := &requestLog{ResponseWriter: w, status: 200, cache: "-", reason: "-"}
 		w = record
@@ -78,14 +85,16 @@ func reply(w http.ResponseWriter, status int, body any) {
 
 // invalidateLocked also prevents a concurrent refresh from restoring stale data.
 func (a *api) invalidateLocked() {
+	if a.refreshing != nil {
+		a.refreshing.cancel()
+	}
 	a.invalid = true
 	a.cached = nil
 	a.validUntil = time.Time{}
 }
 
-func (a *api) refreshDoors(f *refresh) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+func (a *api) refreshDoors(ctx context.Context, f *refresh) {
+	defer f.cancel()
 	doors, err := a.client.doors(ctx)
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -102,6 +111,9 @@ func (a *api) refreshDoors(f *refresh) {
 }
 
 func (a *api) load(ctx context.Context, record *requestLog) ([]Door, error) {
+	if ctx.Err() != nil {
+		return nil, failed
+	}
 	a.mu.Lock()
 	if a.invalid || a.client.session.expired() {
 		a.invalidateLocked()
@@ -117,9 +129,11 @@ func (a *api) load(ctx context.Context, record *requestLog) ([]Door, error) {
 	f := a.refreshing
 	if f == nil {
 		record.cache = "miss"
-		f = &refresh{done: make(chan struct{})}
+		// A single waiter may disconnect while other requests still need the list.
+		refreshCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		f = &refresh{done: make(chan struct{}), cancel: cancel}
 		a.refreshing = f
-		go a.refreshDoors(f)
+		go a.refreshDoors(refreshCtx, f)
 	} else {
 		record.cache = "wait"
 	}
@@ -162,14 +176,35 @@ func (a *api) list(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *api) open(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		Community string `json:"communityId"`
-		Door      string `json:"doorControlId"`
-	}
+// Each request field must occur exactly once. Struct decoding would
+// silently accept duplicate keys and case-insensitive aliases.
+func readFields(w http.ResponseWriter, r *http.Request, fields map[string]*string) bool {
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-	d.DisallowUnknownFields()
-	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || input.Community == "" || input.Door == "" {
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+	for d.More() {
+		tok, err := d.Token()
+		key, ok := tok.(string)
+		target := fields[key]
+		if err != nil || !ok || target == nil {
+			return false
+		}
+		value, err := d.Token()
+		text, ok := value.(string)
+		if err != nil || !ok || strings.TrimSpace(text) == "" {
+			return false
+		}
+		*target = text
+		delete(fields, key)
+	}
+	tok, err := d.Token()
+	return err == nil && tok == json.Delim('}') && len(fields) == 0 && d.Decode(new(any)) == io.EOF
+}
+
+func (a *api) open(w http.ResponseWriter, r *http.Request) {
+	var community, doorID string
+	if !readFields(w, r, map[string]*string{"communityId": &community, "doorControlId": &doorID}) {
 		reply(w, 400, map[string]string{"error": "invalid_door"})
 		return
 	}
@@ -183,7 +218,7 @@ func (a *api) open(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, door := range doors {
-		if door.Community == input.Community && door.ID == input.Door {
+		if door.Community == community && door.ID == doorID {
 			if err := a.client.open(r.Context(), door.Community, door.ID); err != nil {
 				a.upstreamError(w, err)
 				return

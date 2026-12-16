@@ -6,3 +6,7 @@ session.json
 # codex
 AGENTS.md
 AGENTS_LOCAL.md
+
+/data/
+/config/
+.env
