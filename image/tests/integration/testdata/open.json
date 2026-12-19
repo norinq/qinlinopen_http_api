@@ -1,0 +1,58 @@
+{
+  "request": {
+    "fields": {},
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "User-Agent": "Dart/3.8 (dart:io)",
+      "openid": "offline-device",
+      "qchannel": "google",
+      "qplatform": "0",
+      "qvendor": "linux",
+      "qversioncode": "3146"
+    },
+    "method": "POST",
+    "path": "/api/open/doorcontrol/v2/open",
+    "query": {
+      "appChannel": [
+        "1"
+      ],
+      "communityId": [
+        "42"
+      ],
+      "doorControlId": [
+        "8"
+      ],
+      "nonce": [
+        "<nonce>"
+      ],
+      "sessionId": [
+        "offline-session"
+      ],
+      "sign": [
+        "<sign>"
+      ],
+      "timestamp": [
+        "<timestamp>"
+      ],
+      "version": [
+        "5.2.6"
+      ]
+    }
+  },
+  "response": {
+    "body": {
+      "code": 0,
+      "data": {
+        "authType": 0,
+        "communityId": 42,
+        "communityName": "示例小区",
+        "hasToAudited": 0,
+        "managerMobile": "00000000000",
+        "openDoorState": 1
+      },
+      "message": "success"
+    },
+    "contentType": "application/json;charset=UTF-8",
+    "status": 200
+  }
+}

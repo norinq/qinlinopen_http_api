@@ -1,0 +1,130 @@
+[
+  {
+    "request": {
+      "method": "POST",
+      "path": "/api/app/user/v2/communityInfo",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "Dart/3.8 (dart:io)",
+        "openid": "offline-device",
+        "qchannel": "google",
+        "qplatform": "0",
+        "qvendor": "linux",
+        "qversioncode": "3146"
+      },
+      "query": {
+        "sessionId": [
+          "offline-session"
+        ]
+      },
+      "fields": {
+        "method": "communityInfo",
+        "nonce": "<nonce>",
+        "sign": "<sign>",
+        "timestamp": "<milliseconds>",
+        "version": "5.2.6"
+      }
+    },
+    "response": {
+      "status": 200,
+      "contentType": "application/json;charset=UTF-8",
+      "body": {
+        "code": 0,
+        "data": [
+          {
+            "authenticationType": 0,
+            "buildingName": "示例楼",
+            "cityId": 0,
+            "cityName": "示例市",
+            "communityCode": "DEMO",
+            "communityId": 42,
+            "communityName": "示例小区",
+            "defaultCall": 0,
+            "districtId": 0,
+            "districtName": "示例区",
+            "expiresSetting": 0,
+            "expiryDate": "2099-01-01",
+            "faceCameraOpen": 0,
+            "houseId": 0,
+            "houseNo": "示例房号",
+            "latitude": 0.0,
+            "longitude": 0.0,
+            "openHousingManagement": 0,
+            "propertyPhone": "00000000000",
+            "provinceId": 0,
+            "provinceName": "示例省",
+            "skipCall": 0,
+            "userId": 0
+          }
+        ],
+        "message": "success"
+      }
+    }
+  },
+  {
+    "request": {
+      "method": "POST",
+      "path": "/api/app/user/v2/queryUserDoorByCacheNew",
+      "headers": {
+        "Content-Type": "multipart/form-data",
+        "User-Agent": "Dart/3.8 (dart:io)",
+        "openid": "offline-device",
+        "qchannel": "google",
+        "qplatform": "0",
+        "qvendor": "linux",
+        "qversioncode": "3146"
+      },
+      "query": {
+        "sessionId": [
+          "offline-session"
+        ]
+      },
+      "fields": {
+        "communityId": "42",
+        "nonce": "<nonce>",
+        "sign": "<sign>",
+        "timestamp": "<milliseconds-string>",
+        "version": "5.2.6"
+      }
+    },
+    "response": {
+      "status": 200,
+      "contentType": "application/json;charset=UTF-8",
+      "body": {
+        "code": 0,
+        "data": {
+          "authorizeExpired": 0,
+          "commonlyUsedDoor": {
+            "color": 0,
+            "deviceModel": "DEMO",
+            "doorControlId": 7,
+            "doorControlName": "B门",
+            "doorControlUsefor": "示例",
+            "has3gModule": false,
+            "hasBluetoothModule": false,
+            "macAddress": "02:00:00:00:00:01",
+            "module": 0,
+            "online": "1",
+            "status": 0
+          },
+          "userDoorDTOS": [
+            {
+              "color": 0,
+              "deviceModel": "DEMO",
+              "doorControlId": 8,
+              "doorControlName": "A门",
+              "doorControlUsefor": "示例",
+              "has3gModule": false,
+              "hasBluetoothModule": false,
+              "macAddress": "02:00:00:00:00:02",
+              "module": 0,
+              "online": "1",
+              "status": 0
+            }
+          ]
+        },
+        "message": "success"
+      }
+    }
+  }
+]

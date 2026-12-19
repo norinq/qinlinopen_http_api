@@ -59,8 +59,8 @@ func TestSessionBindMounts(t *testing.T) {
 			t.Fatal(err)
 		}
 		calls := 0
-		// 固定测试令牌并统计模拟网关调用，确认只读模式不会发出短信请求。
-		h := NewWeb(path, s, func(string) string { return "test" }, transportFunc(func(*http.Request) (*http.Response, error) {
+		// 统计模拟网关调用，确认只读模式不会发出短信请求。
+		h := NewWeb(path, s, transportFunc(func(*http.Request) (*http.Response, error) {
 			calls++
 			return response("null")
 		}))

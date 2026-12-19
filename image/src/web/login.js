@@ -10,7 +10,6 @@ const errors = {
   wait: "发送过于频繁，请稍后再试。",
   invalid_code: "请在申请短信的浏览器中验证，超时或多次失败请重新获取。",
   login_failed: "登录失败，请核对验证码或稍后再试。",
-  invalid_token: "令牌无效或会话已过期，请刷新页面。",
   save_failed: "会话保存失败，请检查服务目录的写入权限。",
   session_read_only: "请联系管理员更新会话，或改用可写的会话目录并重启服务。",
   upstream_error: "亲邻服务暂时不可用，请稍后重试。",
@@ -32,14 +31,14 @@ function message(text, error = false) {
 async function api(path, body) {
   const headers = {"X-Qinlin-Web":"1", "Content-Type":"application/json"};
   if (sessionView) headers["X-Qinlin-View"] = sessionView;
-  const res = await fetch("/api/" + path, {
+  const res = await fetch("api/" + path, {
     method: body ? "POST" : "GET", cache: "no-store",
     headers,
     body: JSON.stringify(body)
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error);
-  if (["status","login","unlock","logout"].includes(path)) {
+  if (["status","login","logout"].includes(path)) {
     sessionView = res.headers.get("X-Qinlin-View") || "";
   }
   return data;
@@ -61,7 +60,7 @@ function controls() {
 }
 // 切换页面区域并清空旧列表。检查状态和刷新列表时保留原选择，待响应后核对。
 function view(id, title, hint) {
-  for (const name of ["login","unlock","panel"]) $(name).hidden = name !== id;
+  for (const name of ["login","panel"]) $(name).hidden = name !== id;
   $("title").textContent = title;
   $("hint").textContent = hint;
   $("retry").hidden = true;
@@ -119,7 +118,7 @@ function signin() {
   }
   view("login","手机号登录","使用亲邻账号绑定的手机号获取验证码。");
 }
-// 同步服务端会话和浏览器授权状态，选择登录、解锁或门禁面板。
+// 同步服务端会话，选择登录或门禁面板。
 async function status() {
   const previousView = sessionView;
   view("checking", "正在检查登录状态", "");
@@ -127,7 +126,6 @@ async function status() {
   readOnly = state.readOnly === true;
   $("logout").hidden = readOnly;
   if (!state.active) signin();
-  else if (!state.authorized) view("unlock","验证访问权限","已有登录会话，请验证此浏览器的访问权限。");
   else {
     // 仅在同一登录实例内恢复选择，列表刷新时再按原始编号核对。
     if (!previousView || sessionView !== previousView) selectedDoor = null;
@@ -178,20 +176,16 @@ $("send").onclick = () => {
     },1000);
   });
 };
-for (const name of ["unlock","login"]) {
-  // 拦截登录和解锁表单的默认提交，避免导航导致当前页面状态丢失。
-  $(name).onsubmit = event => {
-    event.preventDefault();
-    // 按表单类型提交验证码或令牌，验证成功后清空输入并加载门禁。
-    run(async () => {
-      message("正在验证…");
-      await api(name, name === "login" ? {phone:$("phone").value,code:$("code").value} : {token:$("token").value.trim()});
-      $(name).reset();
-      message("");
-      await list();
-    });
-  };
-}
+$("login").onsubmit = event => {
+  event.preventDefault();
+  run(async () => {
+    message("正在验证…");
+    await api("login",{phone:$("phone").value,code:$("code").value});
+    $("login").reset();
+    message("");
+    await list();
+  });
+};
 // 将选项索引映射回当前门禁记录。
 $("doors").onchange = () => {
   selectedDoor = doors[$("doors").selectedIndex] ?? null;
@@ -231,5 +225,5 @@ $("logout").onclick = () => {
     message("已退出登录。");
   });
 };
-// 首次展示或从浏览器历史恢复页面时，重新核对会话和授权。
+// 首次展示或从浏览器历史恢复页面时，重新核对会话。
 window.addEventListener("pageshow", () => run(status));

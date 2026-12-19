@@ -11,101 +11,74 @@ import (
 	"time"
 )
 
-// TestAPIRoutes 验证旧入口不会重定向或发出指令，新门禁接口仍共享同一会话和列表缓存。
-func TestAPIRoutes(t *testing.T) {
+// TestDoorBrowserChecks 确保网页请求不能绕过来源和视图检查。
+func TestDoorBrowserChecks(t *testing.T) {
 	f := &fake{t: t, response: `{"code":0,"data":{"openDoorState":1}}`}
 	s := Session{ID: "app:test+", DeviceID: "device"}
-	// 为两项门禁接口使用相同的测试令牌。
-	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), s, func(string) string { return "secret" }, f)
-	paths := []string{"/doors", "/open"}
-	for _, name := range []string{"status", "doors", "open", "sms", "login", "unlock", "logout"} {
-		paths = append(paths, "/web/"+name, "/api/web/"+name)
-	}
-	for _, path := range paths {
-		method := "POST"
-		if strings.HasSuffix(path, "/doors") || strings.HasSuffix(path, "/status") {
-			method = "GET"
-		}
-		w := call(h, method, path, input)
-		if w.Code != 404 || w.Header().Get("Location") != "" {
-			t.Errorf("old route %s %s returned %d", method, path, w.Code)
-		}
-	}
-	if f.lists != 0 || f.opens != 0 {
-		t.Fatal("old route reached upstream")
-	}
-	ctx := context.Background()
-	unlock := webRequest(h, ctx, "unlock", `{"token":"secret"}`, nil, "")
-	cookie, view := unlock.Result().Cookies()[0], unlock.Header().Get("X-Qinlin-View")
-	list := call(h, "GET", "/api/doors", "")
-	page := webRequest(h, ctx, "doors", "", cookie, view)
-	open := call(h, "POST", "/api/open", input)
-	click := webRequest(h, ctx, "open", input, cookie, view)
-	if list.Body.String() != page.Body.String() || open.Body.String() != click.Body.String() {
-		t.Fatal("browser and Bearer responses differ")
-	}
-	for _, w := range []*httptest.ResponseRecorder{list, page, open, click} {
-		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
-			t.Errorf("door API returned %d, headers %v", w.Code, w.Header())
-		}
-	}
-	if f.lists != 1 || f.opens != 2 {
-		t.Fatalf("unexpected requests: lists=%d opens=%d", f.lists, f.opens)
-	}
-}
-
-// TestDoorAuthConflicts 确保共享门禁接口不会忽略混用的凭据或重复请求头中的冲突值。
-func TestDoorAuthConflicts(t *testing.T) {
-	f := &fake{t: t, response: `{"code":0,"data":{"openDoorState":1}}`}
-	s := Session{ID: "app:test+", DeviceID: "device"}
-	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), s, func(string) string { return "secret" }, f)
-	unlock := webRequest(h, context.Background(), "unlock", `{"token":"secret"}`, nil, "")
-	cookie, view := unlock.Result().Cookies()[0], unlock.Header().Get("X-Qinlin-View")
+	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), s, f)
+	state := webRequest(h, context.Background(), "status", "", nil, "")
+	cookie, view := state.Result().Cookies()[0], state.Header().Get("X-Qinlin-View")
 	for _, tc := range []struct {
 		name   string
 		cookie bool
 		header http.Header
 		want   int
 	}{
-		{"缺少网页标记", true, http.Header{"X-Qinlin-View": {view}, "Sec-Fetch-Site": {"same-origin"}}, 401},
+		{"缺少网页标记", true, http.Header{"X-Qinlin-View": {view}}, 403},
 		{"跨站请求", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Sec-Fetch-Site": {"cross-site"}}, 403},
-		{"网页与令牌", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Authorization": {"Bearer secret"}}, 401},
 		{"缺少视图", true, http.Header{"X-Qinlin-Web": {"1"}, "Sec-Fetch-Site": {"same-origin"}}, 409},
-		{"令牌与网页 Cookie", true, http.Header{"Authorization": {"Bearer secret"}}, 401},
-		{"令牌与旧视图", false, http.Header{"Authorization": {"Bearer secret"}, "X-Qinlin-View": {"old"}}, 401},
-		{"重复令牌", false, http.Header{"Authorization": {"Bearer secret", "Bearer other"}}, 401},
-		{"网页与重复令牌", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Authorization": {"", "Bearer secret"}}, 401},
+		{"只有 Cookie", true, http.Header{}, 403},
+		{"只有短信 Cookie", false, http.Header{"Cookie": {smsCookie + "=pending"}}, 403},
+		{"升级前的网页 Cookie", false, http.Header{"Cookie": {"qinlin_web=old"}}, 403},
+		{"跨站加载", false, http.Header{"Sec-Fetch-Site": {"cross-site"}}, 403},
+		{"跨站来源", false, http.Header{"Origin": {"https://other.example"}}, 403},
+		{"只有资源类型", false, http.Header{"Sec-Fetch-Dest": {"image"}}, 403},
+		{"只有导航标记", false, http.Header{"Sec-Fetch-User": {"?1"}}, 403},
+		{"预取", false, http.Header{"Sec-Purpose": {"prefetch"}}, 403},
+		{"带网页凭据的预取", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Sec-Purpose": {"prefetch"}}, 403},
+		{"旧版预取标记", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Purpose": {"prefetch"}}, 403},
 		{"重复网页标记", true, http.Header{"X-Qinlin-Web": {"1", "0"}, "X-Qinlin-View": {view}}, 403},
 		{"重复来源", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Sec-Fetch-Site": {"same-origin", "cross-site"}}, 403},
 		{"重复视图", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view, "old"}}, 409},
 	} {
-		r := httptest.NewRequest("POST", "/api/open", strings.NewReader(input))
-		r.Header = tc.header
-		if tc.cookie {
-			r.AddCookie(cookie)
-		}
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Code != tc.want || w.Header().Get("Cache-Control") != "no-store" {
-			t.Errorf("%s: got %d, want %d", tc.name, w.Code, tc.want)
+		for _, r := range []*http.Request{
+			httptest.NewRequest("POST", "/api/open", strings.NewReader(input)),
+			httptest.NewRequest("GET", "/api/open?door=0", nil),
+		} {
+			r.Header = tc.header.Clone()
+			if tc.cookie {
+				r.AddCookie(cookie)
+			}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.want || w.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("%s %s: got %d, want %d", r.Method, tc.name, w.Code, tc.want)
+			}
 		}
 	}
 	if f.lists != 0 || f.opens != 0 {
 		t.Errorf("ambiguous requests reached upstream: lists=%d opens=%d", f.lists, f.opens)
+	}
+	r := httptest.NewRequest("GET", "/api/doors", nil)
+	r.AddCookie(&http.Cookie{Name: "proxy", Value: "example"})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 || f.lists != 1 || f.opens != 0 {
+		t.Error("unrelated proxy cookie blocked direct access")
 	}
 }
 
 // TestStaticAssets 核对对外提供的三个文件、浏览器和共享缓存策略及条件请求。
 func TestStaticAssets(t *testing.T) {
 	t.Setenv("QINLIN_WEB_DIR", "../../src/web")
-	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil, nil)
+	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil)
 	if w := call(h, "GET", "/favicon.ico", ""); w.Code != 204 {
 		t.Errorf("favicon: %d", w.Code)
 	}
-	for _, tc := range []struct{ path, content, policy string }{
-		{"/", "手机号码", "no-cache"},
-		{"/assets/login.css?v=1", "box-sizing", "public, max-age=604800"},
-		{"/assets/login.js?v=12", `fetch("/api/"`, "public, max-age=604800"},
+	for _, tc := range []struct{ path, content, contentType, policy string }{
+		{"/", "手机号码", "text/html; charset=utf-8", "no-cache"},
+		{"/assets/login.css?v=1", "box-sizing", "text/css; charset=utf-8", "public, max-age=604800"},
+		{"/assets/login.js?v=13", `fetch("api/"`, "text/javascript; charset=utf-8", "public, max-age=604800"},
 	} {
 		req := httptest.NewRequest("GET", tc.path, nil)
 		req.Header.Set("Accept-Encoding", "gzip, br")
@@ -114,11 +87,11 @@ func TestStaticAssets(t *testing.T) {
 		if w.Header().Get("Content-Encoding") != "" {
 			t.Errorf("%s: unexpected application compression", tc.path)
 		}
-		if tc.path != "/" && !strings.Contains(call(h, "GET", "/", "").Body.String(), tc.path+`"`) {
+		if tc.path != "/" && !strings.Contains(call(h, "GET", "/", "").Body.String(), `"`+strings.TrimPrefix(tc.path, "/")+`"`) {
 			t.Errorf("missing versioned resource %s", tc.path)
 		}
 		if w.Code != 200 || !strings.Contains(w.Body.String(), tc.content) || w.Header().Get("Content-Security-Policy") == "" ||
-			w.Header().Get("Cache-Control") != tc.policy || w.Header().Get("Set-Cookie") != "" {
+			w.Header().Get("Content-Type") != tc.contentType || w.Header().Get("Cache-Control") != tc.policy || w.Header().Get("Set-Cookie") != "" {
 			t.Errorf("%s: unexpected static response %d, headers %v", tc.path, w.Code, w.Header())
 		}
 		for header, validator := range map[string]string{"If-Modified-Since": "Last-Modified", "If-None-Match": "ETag"} {
@@ -137,7 +110,7 @@ func TestStaticAssets(t *testing.T) {
 func TestStaticFilesOnDemand(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("QINLIN_WEB_DIR", dir)
-	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil, nil)
+	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil)
 	if w := call(h, "GET", "/", ""); w.Code != 404 || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("missing page served or cached")
 	}
@@ -174,7 +147,13 @@ func TestStaticFilesOnDemand(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "login.css"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/private", "/api/private", "/index.html", "/session.json", "/assets/", "/assets/session.json", "/web/index.html", "/assets/login.js", "/assets/login.css"} {
+	// 旧开门和解锁入口必须返回 404，避免重定向到现有接口。
+	for _, path := range []string{"/open", "/web/open", "/api/web/open", "/api/unlock"} {
+		if w := call(h, "POST", path, input); w.Code != 404 || w.Header().Get("Location") != "" {
+			t.Errorf("obsolete route %s returned %d", path, w.Code)
+		}
+	}
+	for _, path := range []string{"/doors", "/private", "/api/private", "/index.html", "/session.json", "/assets/", "/assets/session.json", "/web/index.html", "/assets/login.js", "/assets/login.css"} {
 		if w := call(h, "GET", path, ""); w.Code != 404 {
 			t.Errorf("unexpected static path %s returned %d", path, w.Code)
 		}

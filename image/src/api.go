@@ -4,36 +4,22 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log"
 	"net/http"
-	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-// APIToken 优先使用 QINLIN_API_TOKEN，去除首尾空白后为空时从会话 ID 派生令牌。
-func APIToken(sessionID string) string {
-	if token := strings.TrimSpace(os.Getenv("QINLIN_API_TOKEN")); token != "" {
-		return token
-	}
-	// Keep the local bearer token separate from the upstream credential.
-	mac := hmac.New(sha256.New, []byte(sessionID))
-	mac.Write([]byte("qinlinopen_http_api/bearer/v1"))
-	return hex.EncodeToString(mac.Sum(nil))
-}
-
 // NewHTTPServer 配置入站 HTTP 服务，监听和退出由主程序管理。
 func NewHTTPServer(addr, sessionPath string, session Session) *http.Server {
 	return &http.Server{
 		Addr:           addr,
-		Handler:        NewWeb(sessionPath, session, APIToken, nil),
+		Handler:        NewWeb(sessionPath, session, nil),
 		ReadTimeout:    5 * time.Second,
 		WriteTimeout:   30 * time.Second,
 		IdleTimeout:    60 * time.Second,
@@ -45,6 +31,24 @@ func NewHTTPServer(addr, sessionPath string, session Session) *http.Server {
 type api struct {
 	client  *client
 	opening sync.Mutex
+}
+
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+type doorsResponse struct {
+	Doors []Door `json:"doors"`
+}
+
+type openResponse struct {
+	Opened bool `json:"opened"`
+}
+
+type statusResponse struct {
+	Active     bool `json:"active"`
+	Authorized bool `json:"authorized"`
+	ReadOnly   bool `json:"readOnly"`
 }
 
 type requestLog struct {
@@ -62,18 +66,19 @@ func (w *requestLog) WriteHeader(status int) {
 // Unwrap 返回底层响应写入器，供 HTTP 控制器访问其原有能力。
 func (w *requestLog) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// NewHandler 为指定会话创建使用 Bearer 令牌鉴权的门禁查询和开门接口。
-func NewHandler(session Session, token string, transport http.RoundTripper) http.Handler {
-	return newAPI(newClient(session, transport), token, nil)
+// NewHandler 为指定会话创建门禁查询和开门接口。
+func NewHandler(session Session, transport http.RoundTripper) http.Handler {
+	return newAPI(newClient(session, transport), nil)
 }
 
-// newAPI 为指定客户端创建门禁处理器，支持令牌鉴权和可选的浏览器鉴权。
-func newAPI(c *client, token string, browserAuth func(http.ResponseWriter, *http.Request) bool) http.Handler {
+// newAPI 为指定客户端创建门禁处理器，支持直接调用和网页会话检查。
+func newAPI(c *client, browserAuth func(http.ResponseWriter, *http.Request) bool) http.Handler {
 	a := &api{client: c}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/doors", a.list)
+	mux.HandleFunc("GET /api/open", a.open)
 	mux.HandleFunc("POST /api/open", a.open)
-	// 统一校验客户端或浏览器凭据、限制处理时间，并将日志中的未知路径替换为固定值。
+	// 统一检查会话、限制处理时间，并将日志中的未知路径替换为固定值。
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		record := &requestLog{ResponseWriter: w, status: 200, cache: "-", reason: "-"}
@@ -87,13 +92,25 @@ func newAPI(c *client, token string, browserAuth func(http.ResponseWriter, *http
 			log.Printf("method=%q path=%s status=%d duration=%s cache=%s error=%s", r.Method, path, record.status, time.Since(start), record.cache, record.reason)
 		}()
 		w.Header().Set("Cache-Control", "no-store")
-		if browserAuth != nil && r.Header.Get("X-Qinlin-Web") != "" {
+		if c.session.ID == "" {
+			reply(w, 401, errorResponse{"unauthorized"})
+			return
+		}
+		// 预取不能触发门禁操作，即使请求同时带有完整的网页凭据。
+		if len(r.Header.Values("Sec-Purpose")) != 0 || len(r.Header.Values("Purpose")) != 0 {
+			webError(w, 403, "forbidden")
+			return
+		}
+		if len(r.Header.Values("X-Qinlin-Web")) != 0 {
+			if browserAuth == nil {
+				webError(w, 403, "forbidden")
+				return
+			}
 			if !browserAuth(w, r) {
 				return
 			}
-		} else if !validBearer(r, token) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			reply(w, 401, map[string]string{"error": "unauthorized"})
+		} else if !directRequest(r) {
+			webError(w, 403, "forbidden")
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -102,15 +119,21 @@ func newAPI(c *client, token string, browserAuth func(http.ResponseWriter, *http
 	})
 }
 
-// validBearer 仅接受一个令牌，避免网页标记丢失时用令牌跳过视图校验。
-func validBearer(r *http.Request, token string) bool {
-	auth := r.Header.Values("Authorization")
-	if token == "" || len(auth) != 1 ||
-		len(r.Header.Values(viewHeader)) != 0 || len(r.Header.Values("X-Qinlin-Web")) != 0 {
-		return false
+// directRequest 避免网页标记丢失时将浏览器请求当成脚本调用。
+func directRequest(r *http.Request) bool {
+	for _, key := range []string{viewHeader, "Origin", "Referer", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-Fetch-User"} {
+		if len(r.Header.Values(key)) != 0 {
+			return false
+		}
 	}
-	_, err := r.Cookie("qinlin_web")
-	return err == http.ErrNoCookie && subtle.ConstantTimeCompare([]byte(auth[0]), []byte("Bearer "+token)) == 1
+	// 升级前签发的 Cookie 可能仍在浏览器中。代理自己的 Cookie 不影响脚本调用。
+	for _, cookie := range r.Cookies() {
+		switch cookie.Name {
+		case webCookie, smsCookie, "qinlin_web", "qinlin_sms":
+			return false
+		}
+	}
+	return true
 }
 
 // reply 设置 HTTP 状态码，并将响应正文编码为 UTF-8 JSON。
@@ -123,7 +146,7 @@ func reply(w http.ResponseWriter, status int, body any) {
 // upstreamError 记录上游错误类别并返回 502。
 func upstreamError(w http.ResponseWriter, err error) {
 	w.(*requestLog).reason = err.Error()
-	reply(w, 502, map[string]string{"error": err.Error()})
+	reply(w, 502, errorResponse{err.Error()})
 }
 
 // doors 获取当前会话的门禁列表。返回 false 时已写入错误响应，调用方应停止处理。
@@ -140,7 +163,7 @@ func (a *api) doors(w http.ResponseWriter, r *http.Request) ([]Door, bool) {
 // list 将当前会话的授权门禁列表写入 doors 字段。
 func (a *api) list(w http.ResponseWriter, r *http.Request) {
 	if doors, ok := a.doors(w, r); ok {
-		reply(w, 200, map[string][]Door{"doors": doors})
+		reply(w, 200, doorsResponse{doors})
 	}
 }
 
@@ -167,18 +190,39 @@ func readFields(w http.ResponseWriter, r *http.Request, fields map[string]*strin
 		delete(fields, key)
 	}
 	tok, err := d.Token()
-	return err == nil && tok == json.Delim('}') && len(fields) == 0 && d.Decode(new(any)) == io.EOF
+	if err != nil || tok != json.Delim('}') || len(fields) != 0 {
+		return false
+	}
+	_, err = d.Token()
+	return err == io.EOF
 }
 
-// open 按小区和门禁编号核对权限后提交一次开门请求。已有请求执行时返回 409。
+// open 按列表下标或小区和门禁编号选择授权门禁，两种方式共用开门锁。
 func (a *api) open(w http.ResponseWriter, r *http.Request) {
 	var community, doorID string
-	if !readFields(w, r, map[string]*string{"communityId": &community, "doorControlId": &doorID}) {
-		reply(w, 400, map[string]string{"error": "invalid_door"})
+	var index uint64
+	switch r.Method {
+	case http.MethodGet:
+		raw, ok := strings.CutPrefix(r.URL.RawQuery, "door=")
+		n, err := strconv.ParseUint(raw, 10, 64)
+		if !ok || err != nil || r.ContentLength != 0 {
+			reply(w, 400, errorResponse{"invalid_door"})
+			return
+		}
+		index = n
+	case http.MethodPost:
+		if !readFields(w, r, map[string]*string{"communityId": &community, "doorControlId": &doorID}) {
+			reply(w, 400, errorResponse{"invalid_door"})
+			return
+		}
+	default:
+		// Go 的 GET 路由也匹配 HEAD，探测请求不得触发开门。
+		w.Header().Set("Allow", "GET, POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 	if !a.opening.TryLock() {
-		reply(w, 409, map[string]string{"error": "open_in_progress"})
+		reply(w, 409, errorResponse{"open_in_progress"})
 		return
 	}
 	defer a.opening.Unlock()
@@ -186,41 +230,38 @@ func (a *api) open(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	for _, door := range doors {
-		if door.Community == community && door.ID == doorID {
+	for i, door := range doors {
+		if (r.Method == http.MethodGet && uint64(i) == index) ||
+			(r.Method == http.MethodPost && door.Community == community && door.ID == doorID) {
 			if err := a.client.open(r.Context(), door.Community, door.ID); err != nil {
 				upstreamError(w, err)
 				return
 			}
-			reply(w, 200, map[string]bool{"opened": true})
+			reply(w, 200, openResponse{true})
 			return
 		}
 	}
-	reply(w, 404, map[string]string{"error": "door_not_found"})
+	reply(w, 404, errorResponse{"door_not_found"})
 }
-
-var mobile = regexp.MustCompile("^1[0-9]{10}$")
 
 type apiServer struct {
 	mu       sync.RWMutex // 切换会话时等待在途请求结束
 	auth     sync.Mutex   // 串行处理登录变更，短信请求期间允许查询状态
 	sessions *sessionManager
-	tokenFor func(string) string
 	handler  http.Handler
-	token    string
+	view     string
 }
 
-// NewWeb 创建共享一个亲邻会话的网页和 Bearer API 处理器。
-// 启动时检查会话路径，后续登录成功时通过 tokenFor 取得新会话的访问令牌。
-func NewWeb(path string, s Session, tokenFor func(string) string, transport http.RoundTripper) http.Handler {
-	b := &apiServer{sessions: newSessionManager(path, s, transport), tokenFor: tokenFor}
+// NewWeb 创建共享一个亲邻会话的网页和 API 处理器。
+func NewWeb(path string, s Session, transport http.RoundTripper) http.Handler {
+	b := &apiServer{sessions: newSessionManager(path, s, transport)}
 	b.bindAPI()
 	mux := http.NewServeMux()
 	registerStatic(mux)
-	for _, path := range []string{"/api/status", "/api/sms", "/api/login", "/api/unlock", "/api/logout"} {
+	for _, path := range []string{"/api/status", "/api/sms", "/api/login", "/api/logout"} {
 		mux.HandleFunc(path, b.sessionAPI)
 	}
-	// 两种鉴权方式共用门禁处理器，执行期间保持当前会话。
+	// 网页和直接调用共用门禁处理器，执行期间保持当前会话。
 	doors := func(w http.ResponseWriter, r *http.Request) {
 		b.mu.RLock()
 		defer b.mu.RUnlock()
@@ -231,20 +272,19 @@ func NewWeb(path string, s Session, tokenFor func(string) string, transport http
 	return mux
 }
 
-// bindAPI 根据当前会话更新本地访问令牌和门禁处理器。
+// bindAPI 在登录或退出后同步切换门禁处理器和视图标识。同一次登录的视图签名固定。
 func (b *apiServer) bindAPI() {
-	c := b.sessions.current
-	b.token = ""
-	if c.session.ID != "" {
-		b.token = b.tokenFor(c.session.ID)
+	b.handler = newAPI(b.sessions.current, b.authorizeDoor)
+	b.view = ""
+	if b.sessions.current.session.ID != "" {
+		b.view = b.signature("view")
 	}
-	b.handler = newAPI(c, b.token, b.authorizeDoor)
 }
 
-// signature 将 Cookie 到期时间或视图标记与当前令牌和登录实例绑定，生成签名。
+// signature 将 Cookie 到期时间或视图标记与当前登录实例绑定。
 func (b *apiServer) signature(until string) string {
 	mac := hmac.New(sha256.New, []byte(b.sessions.current.session.ID))
-	mac.Write([]byte("qinlin/web/v1/" + until + "/" + b.token))
+	mac.Write([]byte("qinlin/web/v2/" + until))
 	if id := b.sessions.current.session.WebID; id != "" {
 		mac.Write([]byte("\x00" + id))
 	}
@@ -253,8 +293,8 @@ func (b *apiServer) signature(until string) string {
 
 // authorized 校验浏览器 Cookie 的有效期和签名。调用方另行决定是否要求会话仍然有效。
 func (b *apiServer) authorized(r *http.Request) bool {
-	cookie, err := r.Cookie("qinlin_web")
-	if err != nil || b.token == "" {
+	cookie, err := r.Cookie(webCookie)
+	if err != nil || b.sessions.current.session.ID == "" {
 		return false
 	}
 	until, signature, ok := strings.Cut(cookie.Value, ".")
@@ -265,24 +305,31 @@ func (b *apiServer) authorized(r *http.Request) bool {
 // Cookies are shared across tabs. Bind the displayed door list to its login.
 const viewHeader = "X-Qinlin-View"
 
+// 省略 Cookie Path，让浏览器按外部请求的 API 目录隔离各个代理前缀。
+// 使用新名称，避免升级时旧的长路径 Cookie 覆盖新值。
+const (
+	webCookie = "qinlin_web_v2"
+	smsCookie = "qinlin_sms_v2"
+)
+
 // currentView 核对标签页持有的登录标识，防止旧页面借用其他标签页更新后的 Cookie 执行操作。
 func (b *apiServer) currentView(w http.ResponseWriter, r *http.Request) bool {
 	views := r.Header.Values(viewHeader)
-	if len(views) != 1 || views[0] != b.signature("view") {
+	if len(views) != 1 || b.view == "" || views[0] != b.view {
 		webError(w, 409, "session_changed")
 		return false
 	}
 	return true
 }
 
-// cookie 登录或解锁后写入签名 Cookie 和视图标识，退出时通知浏览器删除 Cookie。
+// cookie 登录或查询有效会话后写入签名 Cookie 和视图标识，退出时通知浏览器删除 Cookie。
 func (b *apiServer) cookie(w http.ResponseWriter, r *http.Request) {
 	cookie := &http.Cookie{
-		Name: "qinlin_web", Path: "/api/", MaxAge: -1, HttpOnly: true,
+		Name: webCookie, MaxAge: -1, HttpOnly: true,
 		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
 	}
-	if b.token != "" {
-		w.Header().Set(viewHeader, b.signature("view"))
+	if b.sessions.current.session.ID != "" {
+		w.Header().Set(viewHeader, b.view)
 		cookie.MaxAge = 30 * 86400
 		until := strconv.FormatInt(time.Now().Unix()+int64(cookie.MaxAge), 10)
 		cookie.Value = until + "." + b.signature(until)
@@ -290,12 +337,21 @@ func (b *apiServer) cookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, cookie)
 }
 
+// setSMSCookie 在同一外部 API 目录写入或清除临时短信凭据。
+func setSMSCookie(w http.ResponseWriter, r *http.Request, challenge string, age int) {
+	http.SetCookie(w, &http.Cookie{
+		Name: smsCookie, Value: challenge, MaxAge: age,
+		HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+	})
+}
+
 // webError 返回网页错误码，并在日志尚无更具体原因时将该错误码记入日志。
 func webError(w http.ResponseWriter, status int, code string) {
 	if record, ok := w.(*requestLog); ok && record.reason == "-" {
 		record.reason = code
 	}
-	reply(w, status, map[string]string{"error": code})
+	reply(w, status, errorResponse{code})
 }
 
 // webOrigin 校验网页请求标记及浏览器提供的来源信息。
@@ -314,25 +370,24 @@ func (b *apiServer) authorizeDoor(w http.ResponseWriter, r *http.Request) bool {
 	if !webOrigin(w, r) {
 		return false
 	}
-	if len(r.Header.Values("Authorization")) > 1 || r.Header.Get("Authorization") != "" ||
-		!b.sessions.current.active() || !b.authorized(r) {
+	if !b.sessions.current.active() || !b.authorized(r) {
 		webError(w, 401, "unauthorized")
 		return false
 	}
 	return b.currentView(w, r)
 }
 
-// sessionAPI 处理登录状态、短信、登录、解锁和退出。
+// sessionAPI 处理登录状态、短信、登录和退出。
 // 登录状态变更串行处理，等待短信网关期间仍可查询状态。
 func (b *apiServer) sessionAPI(w http.ResponseWriter, r *http.Request) {
 	var authLog *requestLog
 	path := r.URL.Path
 	switch path {
-	case "/api/sms", "/api/login", "/api/logout", "/api/unlock":
+	case "/api/sms", "/api/login", "/api/logout":
 		start := time.Now()
 		authLog = &requestLog{ResponseWriter: w, status: 200, reason: "-"}
 		w = authLog
-		// 记录所有短信申请及失败的登录、退出和解锁请求，省略凭据与请求正文。
+		// 记录所有短信申请及失败的登录和退出请求，省略凭据与请求正文。
 		defer func() {
 			if path == "/api/sms" || authLog.status >= 400 {
 				log.Printf("method=%q path=%s status=%d duration=%s error=%s", r.Method, path, authLog.status, time.Since(start), authLog.reason)
@@ -349,23 +404,20 @@ func (b *apiServer) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		b.mu.RLock()
 		defer b.mu.RUnlock()
 		active := b.sessions.current.active()
-		authorized := active && b.authorized(r)
-		if authorized {
-			w.Header().Set(viewHeader, b.signature("view"))
+		if active {
+			b.cookie(w, r)
 		}
-		reply(w, 200, map[string]bool{"active": active, "authorized": authorized, "readOnly": b.sessions.readOnly})
+		reply(w, 200, statusResponse{Active: active, Authorized: active, ReadOnly: b.sessions.readOnly})
 		return
-	case "POST /api/login", "POST /api/sms", "POST /api/logout", "POST /api/unlock":
+	case "POST /api/login", "POST /api/sms", "POST /api/logout":
 	default:
 		webError(w, 404, "unknown")
 		return
 	}
 
-	var phone, code, token string
+	var phone, code string
 	fields := map[string]*string{}
 	switch route {
-	case "POST /api/unlock":
-		fields["token"] = &token
 	case "POST /api/sms":
 		fields["phone"] = &phone
 	case "POST /api/login":
@@ -395,14 +447,6 @@ func (b *apiServer) sessionAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s = b.sessions.guestSession()
-	case "POST /api/unlock":
-		if !b.sessions.current.active() || subtle.ConstantTimeCompare([]byte(token), []byte(b.token)) != 1 {
-			webError(w, 401, "invalid_token")
-			return
-		}
-		b.cookie(w, r)
-		reply(w, 200, true)
-		return
 	default:
 		if b.sessions.readOnly {
 			webError(w, 403, "session_read_only")
@@ -412,7 +456,7 @@ func (b *apiServer) sessionAPI(w http.ResponseWriter, r *http.Request) {
 			webError(w, 409, "already_active")
 			return
 		}
-		if !mobile.MatchString(phone) {
+		if len(phone) != 11 || phone[0] != '1' || !digits(phone) {
 			webError(w, 400, "invalid_phone")
 			return
 		}
@@ -431,15 +475,11 @@ func (b *apiServer) sessionAPI(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			http.SetCookie(w, &http.Cookie{
-				Name: "qinlin_sms", Value: b.sessions.challenge, Path: "/api/login", MaxAge: 300,
-				HttpOnly: true, SameSite: http.SameSiteStrictMode,
-				Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
-			})
+			setSMSCookie(w, r, b.sessions.challenge, 300)
 			reply(w, 200, true)
 			return
 		}
-		challenge, err := r.Cookie("qinlin_sms")
+		challenge, err := r.Cookie(smsCookie)
 		if err != nil {
 			webError(w, 400, "invalid_code")
 			return
@@ -472,5 +512,8 @@ func (b *apiServer) sessionAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	b.bindAPI()
 	b.cookie(w, r)
+	if route == "POST /api/login" {
+		setSMSCookie(w, r, "", -1)
+	}
 	reply(w, 200, true)
 }

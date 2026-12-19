@@ -7,7 +7,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,7 +45,62 @@ func (f loginTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 
-// TestWebLifecycle 覆盖短信登录、重启后恢复授权、门禁操作、浏览器解锁、退出和会话失效流程。
+// TestProxyCookiePaths 用浏览器可见的 URL 验证 Cookie 随入口目录变化，退出后不再携带网页凭据。
+func TestProxyCookiePaths(t *testing.T) {
+	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{DeviceID: "device"}, loginTransport{&fake{t: t}})
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	external := func(path string) *url.URL {
+		return &url.URL{Scheme: "https", Host: "example.com", Path: path}
+	}
+	const prefix = "/home/entry/api/"
+	proxy := http.StripPrefix("/home/entry", h)
+	var view string
+	request := func(route, body string) {
+		t.Helper()
+		u := external(prefix + route)
+		method := "POST"
+		if body == "" {
+			method = "GET"
+		}
+		r := httptest.NewRequest(method, u.String(), strings.NewReader(body))
+		r.Header.Set("X-Qinlin-Web", "1")
+		r.Header.Set(viewHeader, view)
+		for _, cookie := range jar.Cookies(u) {
+			r.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		proxy.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("%s: %d %s", route, w.Code, w.Body)
+		}
+		jar.SetCookies(u, w.Result().Cookies())
+		if v := w.Header().Get(viewHeader); v != "" {
+			view = v
+		}
+	}
+	request("sms", smsBody)
+	request("login", loginBody)
+	request("doors", "")
+	if cookies := jar.Cookies(external(prefix + "doors")); len(cookies) != 1 || cookies[0].Name != webCookie {
+		t.Fatal("expected only the web cookie after login")
+	}
+	for _, path := range []string{"/api/doors", "/home/other/api/doors", "/home/entry/assets/login.js", "/home/entry/api2/doors"} {
+		if len(jar.Cookies(external(path))) != 0 {
+			t.Errorf("cookie sent outside API directory: %s", path)
+		}
+	}
+	request("logout", "{}")
+	for _, cookie := range jar.Cookies(external(prefix + "doors")) {
+		if cookie.Name == webCookie {
+			t.Error("web cookie survived logout")
+		}
+	}
+}
+
+// TestWebLifecycle 覆盖短信登录、重启后恢复授权、门禁操作、新浏览器访问、退出和会话失效流程。
 func TestWebLifecycle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.json")
 	// 登录和退出都应保存两空格缩进的 JSON，并在文件末尾保留一个换行。
@@ -66,8 +123,7 @@ func TestWebLifecycle(t *testing.T) {
 	f := &fake{t: t, response: `{"code":0,"data":{"openDoorState":1}}`}
 	// 用当前测试会话重建网页服务，模拟重启后仅从文件恢复登录状态。
 	newWeb := func() http.Handler {
-		// 让各次启动使用相同令牌，以便检验登录实例变化对旧 Cookie 的影响。
-		return NewWeb(path, s, func(string) string { return "secret" }, loginTransport{f})
+		return NewWeb(path, s, loginTransport{f})
 	}
 	h := newWeb()
 	var cookie *http.Cookie
@@ -87,7 +143,7 @@ func TestWebLifecycle(t *testing.T) {
 		if r.URL.Path != "/api/"+route || r.Header.Get("Authorization") != "" {
 			t.Error("web request mutated")
 		}
-		if w.Code == 200 && (route == "unlock" || route == "login" || route == "status") {
+		if w.Code == 200 && (route == "login" || route == "status") {
 			view = w.Header().Get("X-Qinlin-View")
 		}
 		if w.Code != status || w.Header().Get("Cache-Control") != "no-store" {
@@ -99,15 +155,20 @@ func TestWebLifecycle(t *testing.T) {
 		t.Fatal("missing web header")
 	}
 	request("GET", "doors", "", 401)
-	request("POST", "login", loginBody, 400)
+	for _, phone := range []string{"1300000000", "130000000000", "23000000000", "1300000000x", "13000000１"} {
+		request("POST", "sms", strings.Replace(smsBody, "13000000000", phone, 1), 400)
+	}
 	sms := request("POST", "sms", smsBody, 200)
 	request("POST", "login", loginBody, 400)
 	cookie = sms.Result().Cookies()[0]
 	request("POST", "sms", smsBody, 429)
 	request("POST", "login", `{"phone":"13000000000","code":"012345","code":"012345"}`, 400)
+	for _, code := range []string{"123", "123456789", "+123", "12 3", "１２"} {
+		request("POST", "login", strings.Replace(loginBody, "012345", code, 1), 400)
+	}
 	w := request("POST", "login", loginBody, 200)
 	cookie = w.Result().Cookies()[0]
-	if cookie.Path != "/api/" || !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode || strings.Contains(cookie.Value, "app:test+") {
+	if cookie.Path != "" || !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode || strings.Contains(cookie.Value, "app:test+") {
 		t.Fatal("unsafe cookie")
 	}
 	info, err := os.Stat(path)
@@ -119,22 +180,31 @@ func TestWebLifecycle(t *testing.T) {
 		t.Fatal("session missing")
 	}
 	checkFormat()
+	loginView := view
 	h = newWeb()
 	view = ""
 	request("GET", "status", "", 200)
-	request("GET", "doors", "", 200)
-	request("POST", "open", input, 200)
-	if f.opens != 1 {
-		t.Fatal("open count")
+	if view == "" || view != loginView {
+		t.Fatal("restoring the same session changed its view")
+	}
+	// 网页和直接 API 应共用缓存，返回相同的列表和开门结果。
+	for _, route := range []struct{ method, name, body string }{{"GET", "doors", ""}, {"POST", "open", input}} {
+		page := request(route.method, route.name, route.body, 200)
+		api := call(h, route.method, "/api/"+route.name, route.body)
+		if api.Code != 200 || api.Header().Get("Cache-Control") != "no-store" || api.Body.String() != page.Body.String() {
+			t.Fatalf("inconsistent %s response", route.name)
+		}
+	}
+	if f.lists != 1 || f.opens != 2 {
+		t.Fatalf("lists=%d opens=%d", f.lists, f.opens)
 	}
 	oldCookie := cookie
 	cookie = nil
 	request("POST", "open", input, 401)
 	request("POST", "logout", "{}", 401)
-	request("POST", "unlock", `{"token":"wrong"}`, 401)
-	cookie = request("POST", "unlock", `{"token":"secret"}`, 200).Result().Cookies()[0]
+	cookie = request("GET", "status", "", 200).Result().Cookies()[0]
 	cleared := request("POST", "logout", "{}", 200).Result().Cookies()[0]
-	if cookie.Path != "/api/" || cleared.Path != cookie.Path || cleared.Name != cookie.Name || cleared.MaxAge >= 0 {
+	if cookie.Path != "" || cleared.Path != cookie.Path || cleared.Name != cookie.Name || cleared.MaxAge >= 0 {
 		t.Fatal("logout did not clear the browser cookie at its original path")
 	}
 	request("POST", "open", input, 401)
@@ -150,6 +220,9 @@ func TestWebLifecycle(t *testing.T) {
 	h = newWeb()
 	cookie = request("POST", "sms", smsBody, 200).Result().Cookies()[0]
 	login := request("POST", "login", loginBody, 200)
+	if view == "" || view == loginView {
+		t.Fatal("new login reused the old view")
+	}
 	cookie = oldCookie
 	request("GET", "doors", "", 401)
 
@@ -196,8 +269,7 @@ func TestWebLoginResponse(t *testing.T) {
 			if err := os.WriteFile(path, []byte(original), 0600); err != nil {
 				t.Fatal(err)
 			}
-			// 提供固定的测试令牌，以便在无效登录后检查 API 是否仍拒绝访问。
-			h := NewWeb(path, Session{DeviceID: "device"}, func(string) string { return "secret" },
+			h := NewWeb(path, Session{DeviceID: "device"},
 				// 先模拟短信受理，再将当前样本作为登录响应的 data 字段返回。
 				transportFunc(func(r *http.Request) (*http.Response, error) {
 					if r.URL.Path == "/member/sms/sendSecurityCode" {
@@ -231,13 +303,11 @@ func TestWebSessionErrors(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing", "session.json")
 	expiry := float64(1)
 	s := Session{ID: "stale", DeviceID: "device", Expiry: &expiry}
-	// 固定令牌，避免令牌变化干扰会话持久化失败时的授权检查。
-	token := func(string) string { return "secret" }
-	h := NewWeb(path, s, token, &fake{t: t})
+
+	h := NewWeb(path, s, &fake{t: t})
 	ctx := context.Background()
-	const unlockBody = `{"token":"secret"}`
 	status := webRequest(h, ctx, "status", "", nil, "")
-	if !strings.Contains(status.Body.String(), `"active":false`) || webRequest(h, ctx, "unlock", unlockBody, nil, "").Code != 401 {
+	if !strings.Contains(status.Body.String(), `"active":false`) || len(status.Result().Cookies()) != 0 {
 		t.Fatal("expired session accepted")
 	}
 	s.Expiry = nil
@@ -245,12 +315,12 @@ func TestWebSessionErrors(t *testing.T) {
 	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	h = NewWeb(path, s, token, &fake{t: t})
+	h = NewWeb(path, s, &fake{t: t})
 	if err := os.Remove(filepath.Dir(path)); err != nil {
 		t.Fatal(err)
 	}
-	unlock := webRequest(h, ctx, "unlock", unlockBody, nil, "")
-	cookie, view := unlock.Result().Cookies()[0], unlock.Header().Get("X-Qinlin-View")
+	state := webRequest(h, ctx, "status", "", nil, "")
+	cookie, view := state.Result().Cookies()[0], state.Header().Get("X-Qinlin-View")
 	// 每次退出失败后继续使用原凭据，检查内存会话是否仍然有效。
 	logout := func() int { return webRequest(h, ctx, "logout", "{}", cookie, view).Code }
 	authorized := func() bool {
@@ -302,8 +372,8 @@ func TestWebSessionErrors(t *testing.T) {
 // TestStatusDuringSMS 验证等待短信网关时，网页仍可查询登录状态。
 func TestStatusDuringSMS(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
-	// 使用固定令牌并阻塞模拟短信网关，直到状态查询完成。
-	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{DeviceID: "device"}, func(string) string { return "test" }, transportFunc(func(r *http.Request) (*http.Response, error) {
+	// 阻塞模拟短信网关，直到状态查询完成。
+	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{DeviceID: "device"}, transportFunc(func(r *http.Request) (*http.Response, error) {
 		close(started)
 		<-release
 		return response("null")
@@ -348,9 +418,9 @@ func TestWebStalePage(t *testing.T) {
 	var view string
 	for _, id := range []string{"old", "new"} {
 		s := Session{DeviceID: "device", ID: "app:test+", WebID: id}
-		// 保持令牌和会话 ID 不变，仅切换网页登录实例以模拟另一个标签页重新登录。
-		h = NewWeb(path, s, func(string) string { return "secret" }, f)
-		w := webRequest(h, ctx, "unlock", `{"token":"secret"}`, cookie, view)
+		// 保持会话 ID 不变，仅切换网页登录实例以模拟另一个标签页重新登录。
+		h = NewWeb(path, s, f)
+		w := webRequest(h, ctx, "status", "", cookie, view)
 		cookie = w.Result().Cookies()[0]
 		if id == "old" {
 			view = w.Header().Get("X-Qinlin-View")
@@ -368,8 +438,23 @@ func TestWebStalePage(t *testing.T) {
 // TestSessionFileValidation 验证空白标识、重复字段和大小写折叠后重名的会话字段均被拒绝。
 func TestSessionFileValidation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.json")
+	const legacy = `{"DEVICEID":"device","\u017fessionId":"test","webID":"view","expireTIME_MS":1.5e3,"extra":{}}`
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := ReadSession(path); err != nil || s.DeviceID != "device" || s.ID != "test" || s.WebID != "view" || s.Expiry == nil || *s.Expiry != 1500 {
+		t.Fatal("legacy session fields were not decoded correctly")
+	}
 	for _, body := range []string{
 		`{"deviceId":"  ","sessionId":"test"}`,
+		`{"deviceId":42}`,
+		`{"deviceId":"device","sessionId":false}`,
+		`{"deviceId":"device","webId":[]}`,
+		`{"deviceId":"device","webId":" view"}`,
+		`{"deviceId":"device","webId":"view\t"}`,
+		`{"deviceId":"device","expireTime_ms":"123"}`,
+		`{"deviceId":"device","expireTime_ms":1e999}`,
+		`{"deviceId":"device","sessionID":null,"sessionId":"two"}`,
 		`{"deviceId":"device","sessionId":"one","sessionId":"two"}`,
 		`{"deviceId":"device","sessionId":"one","sessionID":"two"}`,
 		`{"deviceId":"device","sessionId":"one","\u017fessionId":"two"}`,
@@ -403,9 +488,8 @@ func TestLogoutStopsDetachedRefresh(t *testing.T) {
 		}
 	})
 	s := Session{ID: "test", DeviceID: "device"}
-	// 使用固定令牌解锁测试会话，后续请求共享同一份刷新状态。
-	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), s, func(string) string { return "secret" }, transport)
-	auth := webRequest(h, context.Background(), "unlock", `{"token":"secret"}`, nil, "")
+	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), s, transport)
+	auth := webRequest(h, context.Background(), "status", "", nil, "")
 	cookie := auth.Result().Cookies()[0]
 	view := auth.Header().Get("X-Qinlin-View")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -455,7 +539,7 @@ func webRequest(h http.Handler, ctx context.Context, route, body string, cookie 
 const smsBody = `{"phone":"13000000000"}`
 const loginBody = `{"phone":"13000000000","code":"012345"}`
 
-// TestReadOnlySession 验证只读会话可解锁和开门，但禁止退出、申请短信和提交验证码。
+// TestReadOnlySession 验证只读会话可查询和开门，但禁止退出、申请短信和提交验证码。
 func TestReadOnlySession(t *testing.T) {
 	ctx := context.Background()
 	for _, target := range []string{"directory", "file"} {
@@ -479,15 +563,14 @@ func TestReadOnlySession(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// 让有效和过期会话使用同一测试令牌，单独验证只读限制。
-			token := func(string) string { return "secret" }
+
 			f := &fake{t: t, response: `{"code":0,"data":{"openDoorState":1}}`}
-			h := NewWeb(path, s, token, f)
-			unlock := webRequest(h, ctx, "unlock", `{"token":"secret"}`, nil, "")
-			if unlock.Code != 200 || len(unlock.Result().Cookies()) != 1 {
-				t.Fatal("read-only session could not be unlocked")
+			h := NewWeb(path, s, f)
+			state := webRequest(h, ctx, "status", "", nil, "")
+			if state.Code != 200 || len(state.Result().Cookies()) != 1 {
+				t.Fatal("read-only session did not issue a cookie")
 			}
-			cookie, view := unlock.Result().Cookies()[0], unlock.Header().Get("X-Qinlin-View")
+			cookie, view := state.Result().Cookies()[0], state.Header().Get("X-Qinlin-View")
 			if w := webRequest(h, ctx, "logout", "{}", cookie, view); w.Code != 403 || !strings.Contains(w.Body.String(), "session_read_only") {
 				t.Errorf("logout: %d %s", w.Code, w.Body)
 			}
@@ -497,7 +580,7 @@ func TestReadOnlySession(t *testing.T) {
 			expired := float64(1)
 			s.Expiry = &expired
 			// 将任何上游调用标为失败，确保只读检查发生在发送请求之前。
-			h = NewWeb(path, s, token, transportFunc(func(*http.Request) (*http.Response, error) {
+			h = NewWeb(path, s, transportFunc(func(*http.Request) (*http.Response, error) {
 				t.Error("read-only login reached upstream")
 				return response("null")
 			}))
@@ -521,7 +604,7 @@ func TestReadOnlySession(t *testing.T) {
 func TestCanceledSMS(t *testing.T) {
 	calls := 0
 	// 统计模拟网关调用次数，确保只有后续有效请求到达网关。
-	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil, transportFunc(func(*http.Request) (*http.Response, error) {
+	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, transportFunc(func(*http.Request) (*http.Response, error) {
 		calls++
 		return response("null")
 	}))
@@ -533,28 +616,6 @@ func TestCanceledSMS(t *testing.T) {
 	}
 	if w := webRequest(h, context.Background(), "sms", smsBody, nil, ""); w.Code != 200 || calls != 1 {
 		t.Error("canceled request consumed the cooldown")
-	}
-}
-
-// TestLoginFailureLogs 检查登录、退出和解锁失败时的日志类别，排除手机号、验证码及浏览器凭据。
-func TestLoginFailureLogs(t *testing.T) {
-	var logs strings.Builder
-	defer log.SetOutput(log.Writer())
-	log.SetOutput(&logs)
-	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil, nil)
-	cookie := &http.Cookie{Name: "qinlin_sms", Value: "private-cookie"}
-	webRequest(h, context.Background(), "login?private-query", loginBody, cookie, "private-view")
-	webRequest(h, context.Background(), "logout", "{}", cookie, "private-view")
-	webRequest(h, context.Background(), "unlock", `{"token":"private-token"}`, nil, "")
-	for _, want := range []string{"path=/api/login status=400", "error=invalid_code", "path=/api/logout status=401", "error=unauthorized", "path=/api/unlock status=401", "error=invalid_token"} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("missing log field %q", want)
-		}
-	}
-	for _, secret := range []string{"13000000000", "012345", "private-"} {
-		if strings.Contains(logs.String(), secret) {
-			t.Error("sensitive request data in logs")
-		}
 	}
 }
 
@@ -589,7 +650,7 @@ func TestSMSResponse(t *testing.T) {
 		logs.Reset()
 		calls := 0
 		// 按样本返回指定的传输错误或响应正文，并记录是否重复调用。
-		h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil, transportFunc(func(r *http.Request) (*http.Response, error) {
+		h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, transportFunc(func(r *http.Request) (*http.Response, error) {
 			calls++
 			if tc.err != nil {
 				return nil, tc.err
@@ -603,8 +664,8 @@ func TestSMSResponse(t *testing.T) {
 		}
 		if tc.want == 200 {
 			if strings.TrimSpace(w.Body.String()) != "true" || len(cookies) != 1 ||
-				cookies[0].Name != "qinlin_sms" || cookies[0].Value == "" || !cookies[0].HttpOnly ||
-				cookies[0].Path != "/api/login" || cookies[0].MaxAge != 300 {
+				cookies[0].Name != smsCookie || cookies[0].Value == "" || !cookies[0].HttpOnly ||
+				cookies[0].Path != "" || cookies[0].MaxAge != 300 {
 				t.Error("SMS acceptance must return true and a five-minute login cookie")
 			}
 		} else if len(cookies) != 0 {

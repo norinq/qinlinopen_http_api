@@ -2,8 +2,6 @@ services:
   qinlin:
     image: ghcr.io/norinq/qinlinopen_http_api:latest
     user: "${QINLIN_UID:-65532}:${QINLIN_GID:-65532}"
-    environment:
-      QINLIN_API_TOKEN: "${QINLIN_API_TOKEN:-}"
     ports:
       - "127.0.0.1:${QINLIN_PORT:-8080}:8080"
     volumes:

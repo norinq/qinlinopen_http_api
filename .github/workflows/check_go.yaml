@@ -66,10 +66,6 @@ jobs:
           session="$RUNNER_TEMP/session.json"
           printf '%s\n' '{"deviceId":"test","sessionId":"test","expireTime_ms":1}' > "$session"
           chmod 644 "$session"
-          token=$(docker run --rm --read-only \
-            --mount "type=bind,src=$session,dst=/app/session.json,readonly" qinlin:ci -print-api-token)
-          [[ "$token" =~ ^[0-9a-f]{64}$ ]]
-          echo "::add-mask::$token"
           docker run -d --name qinlin-ci --read-only \
             -p 127.0.0.1:8080:8080 \
             --mount "type=bind,src=$session,dst=/app/session.json,readonly" qinlin:ci
@@ -77,12 +73,12 @@ jobs:
           base=http://127.0.0.1:8080
           curl -fsS --retry 5 --retry-connrefused --max-time 5 -o /dev/null "$base/"
           curl -fsS --max-time 5 -o /dev/null "$base/assets/login.css"
-          curl -fsS --max-time 5 "$base/assets/login.js" | grep -Fq 'fetch("/api/"'
+          curl -fsS --max-time 5 "$base/assets/login.js" | grep -Fq 'fetch("api/"'
           curl -fsS --max-time 5 -H 'X-Qinlin-Web: 1' "$base/api/status" |
             jq -e '.active == false and .readOnly == true'
           test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$base/doors")" = 404
           status=$(curl -sS --max-time 5 \
             -o "$RUNNER_TEMP/response.json" -w '%{http_code}' \
-            -H "Authorization: Bearer $token" "$base/api/doors")
+            "$base/api/doors")
           test "$status" = 502
           jq -e '.error == "session_expired"' "$RUNNER_TEMP/response.json"

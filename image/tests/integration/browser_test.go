@@ -34,14 +34,14 @@ func TestDoorLabels(t *testing.T) {
 	window.confirm = () => { prompts++; return false; };
 	// 记录开门请求的原始编号，不访问真实服务。
 	window.fetch = async (path, options) => {
-	  if (path === "/api/status") {
+	  if (path === "api/status") {
 	    if (offline) throw new Error("offline");
 	    const state = response({active:true,authorized:true});
 	    state.headers.set("X-Qinlin-View", viewID);
 	    return state;
 	  }
-	  if (path === "/api/doors") return response({doors:rows});
-	  if (path === "/api/open" && options.method === "POST") {
+	  if (path === "api/doors") return response({doors:rows});
+	  if (path === "api/open" && options.method === "POST") {
 	    opens.push(JSON.parse(options.body));
 	    return response({opened:true});
 	  }
@@ -115,7 +115,7 @@ func TestDoorLabels(t *testing.T) {
 	}
 }
 
-// TestReadOnlyPage 验证只读页面隐藏登录和退出入口，保留解锁和开门功能，并能切回可写登录页面。
+// TestReadOnlyPage 验证只读页面隐藏登录和退出入口，保留开门功能，并能切回可写登录页面。
 func TestReadOnlyPage(t *testing.T) {
 	const fixture = `<script>
 	let state = {readOnly:true,active:false,authorized:false};
@@ -123,20 +123,18 @@ func TestReadOnlyPage(t *testing.T) {
 	const response = data => ({ok:true, headers:new Headers(), json:async () => data});
 	// 为页面提供可切换的授权状态和一扇模拟门禁。
 	window.fetch = async path => {
-	  if (path === "/api/status") return response(state);
-	  if (path === "/api/doors") return response({doors:[{communityId:"1",doorControlId:"2"}]});
+	  if (path === "api/status") return response(state);
+	  if (path === "api/doors") return response({doors:[{communityId:"1",doorControlId:"2"}]});
 	  throw new Error("Unexpected request");
 	};
-	// 等首次状态查询结束，再依次模拟未授权、已授权和恢复可写的页面状态。
+	// 等首次状态查询结束，再依次模拟有效会话和恢复可写的页面状态。
 	window.addEventListener("pageshow", () => setTimeout(async () => {
 	  // 按元素 ID 读取对应控件的隐藏状态。
 	  const hidden = id => document.getElementById(id).hidden;
 	  if (!hidden("login") || hidden("retry") || !document.getElementById("title").textContent.includes("只读")) return;
 	  state.active = true;
 	  await run(status);
-	  if (hidden("unlock")) return;
-	  state.authorized = true;
-	  await run(status);
+	  if (document.getElementById("unlock")) return;
 	  if (hidden("panel") || !hidden("logout") || document.getElementById("open").disabled) return;
 	  state = {readOnly:false,active:false,authorized:false};
 	  await run(status);
@@ -158,7 +156,7 @@ func TestSMSCountdown(t *testing.T) {
 	window.clearInterval = () => { tick = null; };
 	// 模拟未登录状态和成功的短信申请。
 	window.fetch = async path => ({ok:true, headers:new Headers(), json:async () =>
-	  path === "/api/status" ? {active:false} : true});
+	  path === "api/status" ? {active:false} : true});
 	// 短信受理后模拟两次延迟回调。
 	window.addEventListener("pageshow", () => setTimeout(async () => {
 	  $("phone").value = "13000000000";
@@ -181,7 +179,7 @@ func TestSMSCountdown(t *testing.T) {
 	}
 }
 
-// TestBrowserSession 让浏览器自行收发 Cookie，使用本地服务和模拟上游完成登录、查询门禁和退出。
+// TestBrowserSession 让浏览器自行收发 Cookie，使用本地服务和模拟上游完成登录、查询门禁、模拟开门和退出。
 func TestBrowserSession(t *testing.T) {
 	const fixture = `<script>
 	// 等待页面的异步操作结束，保留浏览器原生的 fetch 和 Cookie 行为。
@@ -199,24 +197,37 @@ func TestBrowserSession(t *testing.T) {
 	  $("login").requestSubmit();
 	  await ready();
 	  if ($("panel").hidden || $("open").disabled || !(await api("status")).authorized) return;
+	  $("open").click();
+	  await ready();
+	  if (!$("message").textContent.includes("开门请求成功")) return;
 	  window.confirm = text => text.startsWith("退出");
 	  $("logout").click();
 	  await ready();
 	  if (!$("login").hidden && !(await api("status")).active) document.body.textContent = "session checks passed";
 	}, 0));
 	</script>`
-	if dom := browserPage(t, fixture); !strings.Contains(dom, "<body>session checks passed</body>") {
-		t.Fatalf("unexpected session page: %s", dom)
+	for _, prefix := range []string{"", "/gate", "/home/entry"} {
+		t.Run("path"+prefix, func(t *testing.T) {
+			if dom := browserPageAt(t, fixture, prefix); !strings.Contains(dom, "<body>session checks passed</body>") {
+				t.Fatalf("unexpected session page: %s", dom)
+			}
+		})
 	}
 }
 
 // browserPage 在本地提供注入测试脚本的静态页面，用无头浏览器执行后返回页面 DOM。
 func browserPage(t *testing.T, fixture string) string {
 	t.Helper()
+	return browserPageAt(t, fixture, "")
+}
+
+// browserPageAt 模拟代理只剥离入口前缀，不重写 Cookie 或网页内容。
+func browserPageAt(t *testing.T, fixture, prefix string) string {
+	t.Helper()
 	t.Setenv("QINLIN_WEB_DIR", "../../src/web")
 	// 每个浏览器测试独立保存会话，将所有上游调用交给模拟传输层。
 	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{DeviceID: "device"},
-		func(string) string { return "secret" }, loginTransport{&fake{t: t}})
+		loginTransport{&fake{t: t, response: `{"code":0,"data":{"openDoorState":1}}`}})
 	page := strings.Replace(call(h, "GET", "/", "").Body.String(), "</body>", fixture+"</body>", 1)
 	mux := http.NewServeMux()
 	mux.Handle("/assets/", h)
@@ -226,12 +237,12 @@ func browserPage(t *testing.T, fixture string) string {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		io.WriteString(w, page)
 	})
-	server := httptest.NewServer(mux)
+	server := httptest.NewServer(http.StripPrefix(prefix, mux))
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "google-chrome", "--headless", "--disable-background-networking",
-		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=1000", "--dump-dom", server.URL)
+		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=1000", "--dump-dom", server.URL+prefix+"/")
 	dom, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)

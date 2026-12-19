@@ -19,7 +19,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -38,20 +37,121 @@ var (
 	uncertain        = errors.New("open_unconfirmed")
 	invalidResponse  = errors.New("invalid response")
 	responseTooLarge = errors.New("response too large")
-	loginError       = regexp.MustCompile(`(?i)未登[录陆]|(登[录陆]|会话)\s*(状态|态|信息|凭证|时间|令牌|授权)?\s*(已|已经)?\s*(过期|失效|超时)` +
-		`|not logged|session([ _-]*(id|token))?[ _-]+((has|is)[ _-]+)?(expired|invalid)\b`)
-	relogin       = regexp.MustCompile(`重新登[录陆]`)
-	expiryWarning = regexp.MustCompile(`(将|快要|未|还没)[^，。,\n]{0,12}(过期|到期|失效|超时)`)
 )
+
+// skipWord 跳过一个匹配的前缀。英文候选用大写，按 Unicode 简单大小写折叠比较。
+func skipWord(s string, words ...string) string {
+next:
+	for _, word := range words {
+		rest := s
+		for _, want := range word {
+			r, n := utf8.DecodeRuneInString(rest)
+			if r != want && (want > unicode.MaxASCII || foldSessionRune(r) != want) {
+				continue next
+			}
+			rest = rest[n:]
+		}
+		return rest
+	}
+	return s
+}
+
+const asciiAlnum = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+// englishExpiry 检查 session 后面的文字。ID 和 token 可紧接 session，其余单词必须分隔。
+func englishExpiry(s string) bool {
+	const sep = " _-"
+	name := strings.TrimLeft(s, sep)
+	if rest := skipWord(name, "ID", "TOKEN"); rest != name {
+		s = rest
+	}
+	word := strings.TrimLeft(s, sep)
+	if word == s {
+		return false
+	}
+	if rest := skipWord(word, "HAS", "IS"); rest != word {
+		word = strings.TrimLeft(rest, sep)
+		if word == rest {
+			return false
+		}
+	}
+	rest := skipWord(word, "EXPIRED", "INVALID")
+	// 保持 ASCII 单词边界，排除 invalidation、expired_at 等非失效提示。
+	return rest != word && (rest == "" || !strings.ContainsRune(asciiAlnum+"_", rune(rest[0])))
+}
+
+// chineseExpiry 检查“登录”或“会话”后面的文字，区分“已到期”和“过期时间”等说明。
+func chineseExpiry(s string) bool {
+	const space = " \t\n\f\r"
+	s = skipWord(strings.TrimLeft(s, space), "状态", "态", "信息", "凭证", "时间", "令牌", "授权")
+	s = strings.TrimLeft(s, space)
+	if after := skipWord(s, "已经", "已"); after != s {
+		s = strings.TrimLeft(after, space)
+		return skipWord(s, "过期", "到期", "失效", "超时") != s
+	}
+	after := skipWord(s, "过期", "失效", "超时")
+	return after != s && !strings.HasPrefix(strings.TrimLeft(after, space), "时间")
+}
+
+// loginError 仅接受明确的失效提示，避免把未过期、即将过期等提示包含在内。
+func loginError(msg string) bool {
+	for i, r := range msg {
+		s := msg[i:]
+		switch foldSessionRune(r) {
+		case '未':
+			if strings.HasPrefix(s, "未登录") || strings.HasPrefix(s, "未登陆") {
+				return true
+			}
+		case '登', '会':
+			if rest := skipWord(s, "登录", "登陆", "会话"); rest != s && chineseExpiry(rest) {
+				return true
+			}
+		case 'N', 'S':
+			// 接受 user_session_expired 等业务码，排除 possession 等单词中的 session。
+			if i > 0 && strings.ContainsRune(asciiAlnum, rune(msg[i-1])) {
+				continue
+			}
+			if skipWord(s, "NOT LOGGED") != s {
+				return true
+			}
+			if rest := skipWord(s, "SESSION"); rest != s && englishExpiry(rest) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// expiryWarning 提醒词与到期提示之间最多间隔 12 个字符，不能跨逗号、句号或换行。
+func expiryWarning(s string) bool {
+	const maxGap = 12
+	gap := maxGap + 1
+	for s != "" {
+		if rest := skipWord(s, "将", "快要", "未", "还没"); rest != s {
+			s, gap = rest, 0
+			continue
+		}
+		if gap <= maxGap && skipWord(s, "过期", "到期", "失效", "超时") != s {
+			return true
+		}
+		r, size := utf8.DecodeRuneInString(s)
+		s = s[size:]
+		gap++
+		if strings.ContainsRune("，。,\n", r) {
+			gap = maxGap + 1
+		}
+	}
+	return false
+}
 
 // sessionExpired 检查两个消息字段中的会话失效提示，避免将临期提醒当成已过期。
 func sessionExpired(message, msg string) bool {
-	if loginError.MatchString(message) || loginError.MatchString(msg) {
+	if loginError(message) || loginError(msg) {
 		return true
 	}
-	// An expiry reminder may also ask the user to log in again.
-	return (relogin.MatchString(message) || relogin.MatchString(msg)) &&
-		!expiryWarning.MatchString(message) && !expiryWarning.MatchString(msg)
+	relogin := strings.Contains(message, "重新登录") || strings.Contains(message, "重新登陆") ||
+		strings.Contains(msg, "重新登录") || strings.Contains(msg, "重新登陆")
+	return relogin && !expiryWarning(message) && !expiryWarning(msg)
 }
 
 type Session struct {
@@ -68,7 +168,7 @@ func (s Session) expired() bool {
 
 const maxSessionSize = 1 << 20
 
-// foldSessionRune 按 encoding/json 的大小写折叠规则为等价字符选取统一值，例如 ſ 和 S。
+// foldSessionRune 为会话字段名和失效提示中的等价字符选取统一值，例如 ſ 和 S。
 func foldSessionRune(r rune) rune {
 	first := r
 	for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
@@ -111,18 +211,38 @@ func ReadSession(path string) (Session, error) {
 	if !ok {
 		return Session{}, invalid
 	}
-	// Struct unmarshalling also accepts case variants of the same key.
+	// 复用已解析的对象，顶层字段按 encoding/json 的大小写规则匹配与查重。
+	var s Session
+	ids := map[string]*string{"DEVICEID": &s.DeviceID, "SESSIONID": &s.ID, "WEBID": &s.WebID}
 	seen := map[string]bool{}
-	for key := range fields {
+	for key, value := range fields {
 		name := strings.Map(foldSessionRune, key)
 		if seen[name] {
 			return Session{}, invalid
 		}
 		seen[name] = true
+		if value == nil {
+			continue
+		}
+		if id := ids[name]; id != nil {
+			text, ok := value.(string)
+			if !ok || strings.TrimSpace(text) != text {
+				return Session{}, invalid
+			}
+			*id = text
+		} else if name == "EXPIRETIME_MS" {
+			n, ok := value.(json.Number)
+			if !ok {
+				return Session{}, invalid
+			}
+			expiry, err := n.Float64()
+			if err != nil {
+				return Session{}, invalid
+			}
+			s.Expiry = &expiry
+		}
 	}
-	var s Session
-	if json.Unmarshal(b, &s) != nil || strings.TrimSpace(s.DeviceID) == "" ||
-		strings.TrimSpace(s.DeviceID) != s.DeviceID || strings.TrimSpace(s.ID) != s.ID {
+	if s.DeviceID == "" {
 		return Session{}, invalid
 	}
 	return s, nil
@@ -215,12 +335,10 @@ func (s Session) save(path string) error {
 	return os.Rename(f.Name(), path)
 }
 
-// LoadSession 根据启动参数准备会话目录。仅打印令牌时不创建目录。
-func LoadSession(dir string, create bool) (string, Session, error) {
-	if create {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return "", Session{}, err
-		}
+// LoadSession 准备会话目录并读取本地会话。
+func LoadSession(dir string) (string, Session, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", Session{}, err
 	}
 	path := filepath.Join(dir, "session.json")
 	s, err := ReadSession(path)
@@ -335,19 +453,14 @@ func (c *client) post(ctx context.Context, endpoint string, fields map[string]an
 	return c.send(req)
 }
 
-// headers 为上游请求设置设备标识、客户端版本和渠道等公共请求头。
+// headers 为上游请求设置公共请求头，直接写入以保留协议规定的小写键名。
 func (c *client) headers(req *http.Request) {
-	s := c.session
 	req.Header.Set("User-Agent", "Dart/3.8 (dart:io)")
-	for key, val := range map[string]string{
-		"openid":       s.DeviceID,
-		"qplatform":    "0",
-		"qversioncode": env("QINLIN_VERSION_CODE", "3146"),
-		"qchannel":     env("QINLIN_CHANNEL", "google"),
-		"qvendor":      env("QINLIN_VENDOR", "linux"),
-	} {
-		req.Header[key] = []string{val}
-	}
+	req.Header["openid"] = []string{c.session.DeviceID}
+	req.Header["qplatform"] = []string{"0"}
+	req.Header["qversioncode"] = []string{env("QINLIN_VERSION_CODE", "3146")}
+	req.Header["qchannel"] = []string{env("QINLIN_CHANNEL", "google")}
+	req.Header["qvendor"] = []string{env("QINLIN_VENDOR", "linux")}
 }
 
 // send 发送业务请求，将 HTTP 401 视为会话失效，仅对 2xx 响应继续检查业务状态。
@@ -786,7 +899,15 @@ func encryptMobile(phone string) string {
 	return fmt.Sprintf("%X", data)
 }
 
-var smsCode = regexp.MustCompile("^[0-9]{4,8}$")
+// digits 只接受 ASCII 数字，保留手机号和验证码的前导零。
+func digits(s string) bool {
+	for i := range s {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
 
 var smsWait = errors.New("wait")
 
@@ -823,9 +944,11 @@ func (c *client) sms(ctx context.Context, phone string) error {
 	}
 	c.headers(req)
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	for k, v := range map[string]string{"appid": smsAppID, "version": "v2", "nonce": nonce, "timestamp": ts, "sign": fmt.Sprintf("%X", md5.Sum([]byte(plain)))} {
-		req.Header[k] = []string{v}
-	}
+	req.Header["appid"] = []string{smsAppID}
+	req.Header["version"] = []string{"v2"}
+	req.Header["nonce"] = []string{nonce}
+	req.Header["timestamp"] = []string{ts}
+	req.Header["sign"] = []string{fmt.Sprintf("%X", md5.Sum([]byte(plain)))}
 	if err := ctx.Err(); err != nil {
 		return smsFailure(err)
 	}
@@ -991,7 +1114,7 @@ func (m *sessionManager) login(ctx context.Context, phone, code, challenge strin
 		return Session{}, smsConfig
 	}
 	if m.challenge == "" || !hmac.Equal([]byte(challenge), []byte(m.challenge)) ||
-		!smsCode.MatchString(code) || phone != m.phone || time.Since(m.sent) >= 5*time.Minute || m.attempts >= 3 {
+		len(code) < 4 || len(code) > 8 || !digits(code) || phone != m.phone || time.Since(m.sent) >= 5*time.Minute || m.attempts >= 3 {
 		return Session{}, invalidCode
 	}
 	m.attempts++

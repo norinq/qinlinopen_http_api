@@ -24,8 +24,7 @@ func TestSMSResend(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := context.Background()
 				sends, logins := 0, 0
-				// 固定登录后的访问令牌，便于单独检查短信验证状态。
-				h := NewWeb(path, Session{DeviceID: "test"}, func(string) string { return "secret" },
+				h := NewWeb(path, Session{DeviceID: "test"},
 					// 区分短信和登录请求，按场景模拟受理、拒绝或限流并分别计数。
 					transportFunc(func(r *http.Request) (*http.Response, error) {
 						if strings.HasSuffix(r.URL.Path, "/login") {
@@ -115,7 +114,6 @@ func TestRefreshAndCancellation(t *testing.T) {
 		synctest.Wait()
 		ctx, cancel := context.WithCancel(context.Background())
 		r := httptest.NewRequest("GET", "/api/doors", nil).WithContext(ctx)
-		r.Header.Set("Authorization", "Bearer secret")
 		w := httptest.NewRecorder()
 		cancel()
 		start := time.Now()
@@ -247,7 +245,6 @@ func TestCanceledRequestDoesNotStartWork(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			r := httptest.NewRequest("POST", "/api/open", strings.NewReader(input)).WithContext(ctx)
-			r.Header.Set("Authorization", "Bearer secret")
 			w := httptest.NewRecorder()
 			before := calls.Load()
 			h.ServeHTTP(w, r)

@@ -1,10 +1,11 @@
 package main
 
 import (
-	"bytes"
+	"context"
 	"io"
 	"log"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,7 +18,7 @@ func (fn transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { ret
 
 // offline 为自定义上游响应创建带有固定测试会话的离线 API。
 func offline(fn transportFunc) http.Handler {
-	return NewHandler(Session{ID: "private-session", DeviceID: "private-device"}, "secret", fn)
+	return NewHandler(Session{ID: "private-session", DeviceID: "private-device"}, fn)
 }
 
 // response 将给定的 JSON 片段放入业务成功响应的 data 字段。
@@ -38,9 +39,18 @@ func TestNoRetry(t *testing.T) {
 		`{"code":0,"message":"登录态即将过期","msg":"会话已失效"}`:                                  "session_expired",
 		`{"code":500,"message":"登录态已过期"}`:                                               "session_expired",
 		`{"code":0,"message":"登录令牌已失效","data":{"openDoorState":1}}`:                     "session_expired",
+		`{"code":0,"message":"会话已到期","data":{"openDoorState":1}}`:                       "session_expired",
+		`{"code":0,"msg":"登录凭证已经到期","data":{"openDoorState":1}}`:                        "session_expired",
+		`{"code":0,"msg":"user_session_expired","data":{"openDoorState":1}}`:            "session_expired",
 		`{"code":0,"msg":"登录授权已过期","data":{"openDoorState":1}}`:                         "session_expired",
 		`{"success":true,"message":"session token expired","data":{"openDoorState":1}}`: "session_expired",
 		`{"code":500,"msg":"SessionToken is invalid"}`:                                  "session_expired",
+		`{"code":0,"msg":"SESSION_id-has_EXPIRED!"}`:                                    "session_expired",
+		`{"code":0,"msg":"Not Logged In"}`:                                              "session_expired",
+		`{"code":0,"msg":"登陆\t状态 已经 超时"}`:                                               "session_expired",
+		`{"code":0,"msg":"未登陆"}`:                                                        "session_expired",
+		`{"code":0,"message":"将处理，过期请重新登陆"}`:                                            "session_expired",
+		`{"code":0,"message":"快要一二三四五六七八九十甲乙丙到期","msg":"重新登录"}`:                         "session_expired",
 		`{"success":true,"code":401,"data":{"openDoorState":1}}`:                        "session_expired",
 		`{"success":true,"message":"error","msg":"会话已失效","data":{"openDoorState":1}}`:   "session_expired",
 
@@ -71,93 +81,14 @@ func TestNoRetry(t *testing.T) {
 	}
 }
 
-// TestInvalidListNotCached 验证损坏的小区或门禁列表不会进入缓存，后续成功获取的空列表可以复用。
+// TestInvalidListNotCached 损坏的小区或门禁列表不能写入缓存，恢复后空列表只需查询一次。
 func TestInvalidListNotCached(t *testing.T) {
-	for _, data := range []string{
+	communities := []string{
 		`"[broken"`, `null`, `{}`, `{"rows":"[broken"}`, `{"rows":[{"name":"unknown"}]}`, `[{"communityId":1},{}]`,
 		`{"rows":[{"communityId":"42"}],"other":"[{\"communityId\":2,\"communityId\":3}]"}`,
-	} {
-		var calls atomic.Int32
-		// 依次返回损坏的小区列表、含损坏门禁的有效小区以及可缓存的空门禁列表。
-		h := offline(func(r *http.Request) (*http.Response, error) {
-			switch calls.Add(1) {
-			case 1:
-				return response(data)
-			case 2:
-				return response(`[{"communityId":"42"}]`)
-			case 3:
-				return response(`{"rows":"[broken"}`)
-			default:
-				return response(`{"rows":"[]"}`)
-			}
-		})
-		for i, want := range []int{502, 502, 200, 200} {
-			w := call(h, "GET", "/api/doors", "")
-			if i == 0 && calls.Load() != 1 {
-				t.Fatalf("requested doors for invalid communities: %s", data)
-			}
-			if w.Code != want || (want == 200 && strings.TrimSpace(w.Body.String()) != `{"doors":[]}`) {
-				t.Fatal(data, w.Code, w.Body.String())
-			}
-		}
-		if calls.Load() != 4 {
-			t.Fatal(calls.Load())
-		}
 	}
-}
-
-// TestLogRedaction 检查请求日志保留排查所需的字段，同时排除令牌、查询参数和未知路径原文。
-func TestLogRedaction(t *testing.T) {
-	var buf bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(old)
-	// 返回无效的列表数据，触发可预测的上游错误日志。
-	h := offline(func(r *http.Request) (*http.Response, error) { return response(`null`) })
-	call(h, "GET", "/api/doors?token=private-query", "")
-	call(h, "GET", "/private-path", "")
-	for _, s := range []string{"private", "secret", "sessionId", "sign="} {
-		if strings.Contains(buf.String(), s) {
-			t.Fatal("sensitive log field", s)
-		}
-	}
-	for _, s := range []string{"GET", "path=/api/doors", "status=502", "duration=", "cache=miss", "error=upstream_error"} {
-		if !strings.Contains(buf.String(), s) {
-			t.Fatal("missing log field", s)
-		}
-	}
-}
-
-// TestExpiryWarnings 验证会话临期提醒和明确未过期的提示不会使有效会话失效。
-func TestExpiryWarnings(t *testing.T) {
-	for _, msg := range []string{
-		"会话即将过期", "登录态即将过期", "登录状态未过期", "session is not expired",
-		"登录态即将过期，请重新登录", "会话即将过期，请及时重新登录", "登录凭证即将到期，请重新登录", "session ID is not expired",
-		"登录令牌即将失效，请重新登录", "登录授权未过期", "session token has not expired", "session token will expire soon",
-	} {
-		f := &fake{t: t, response: `{"code":0,"message":"` + msg + `","data":{"openDoorState":1}}`}
-		h := handler(f)
-		if w := call(h, "POST", "/api/open", input); w.Code != 200 || call(h, "GET", "/api/doors", "").Code != 200 {
-			t.Errorf("valid session rejected for %q", msg)
-		}
-	}
-}
-
-// doorListHandler 用固定小区和指定门禁数据构造测试接口，供列表校验和缓存测试复用。
-func doorListHandler(data string, calls *atomic.Int32) http.Handler {
-	// 分别响应小区查询和门禁查询，并计数以判断下一次请求是否命中缓存。
-	return offline(func(r *http.Request) (*http.Response, error) {
-		calls.Add(1)
-		if strings.HasSuffix(r.URL.Path, "/communityInfo") {
-			return response(`[{"communityId":"42"}]`)
-		}
-		return response(data)
-	})
-}
-
-// TestDoorListIntegrity 验证小区归属冲突、无效记录或损坏的嵌套分组会使整次刷新失败且不写缓存。
-func TestDoorListIntegrity(t *testing.T) {
-	for _, data := range []string{
+	doors := []string{
+		`{"rows":"[broken"}`,
 		`{"groups":[{"doorControlId":"1"},{}]}`,
 		`{"groups":[{"communityId":"43","rows":[{"doorControlId":"5"}]}]}`,
 		`{"communityId":43,"groups":[{"communityId":42,"rows":[{"doorControlId":"5","communityId":42}]}]}`,
@@ -173,16 +104,77 @@ func TestDoorListIntegrity(t *testing.T) {
 		`{"rows":[{"doorControlId":"1","communityId":null}]}`,
 		`{"rows":[{"doorControlId":"1","communityId":""}]}`,
 		`{"rows":[{"doorControlId":"1"},{"doorControlId":null,"rows":[]}]}`,
-	} {
-		var calls atomic.Int32
-		h := doorListHandler(data, &calls)
-		for range 2 {
-			if w := call(h, "GET", "/api/doors", ""); w.Code != 502 {
-				t.Errorf("accepted invalid list %s", data)
+	}
+	var lists, queries atomic.Int32
+	h := offline(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/communityInfo") {
+			if i := int(lists.Add(1)) - 1; i < len(communities) {
+				return response(communities[i])
 			}
+			return response(`[{"communityId":"42"}]`)
 		}
-		if calls.Load() != 4 {
-			t.Errorf("invalid list cached: %s", data)
+		if i := int(queries.Add(1)) - 1; i < len(doors) {
+			return response(doors[i])
+		}
+		return response(`{"rows":"[]"}`)
+	})
+	for i, data := range append(communities, doors...) {
+		w := call(h, "GET", "/api/doors", "")
+		if w.Code != 502 || int(lists.Load()) != i+1 || int(queries.Load()) != max(0, i+1-len(communities)) {
+			t.Fatalf("invalid or cached list: %s", data)
+		}
+	}
+	for range 2 {
+		w := call(h, "GET", "/api/doors", "")
+		if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"doors":[]}` {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	if int(lists.Load()) != len(communities)+len(doors)+1 || int(queries.Load()) != len(doors)+1 {
+		t.Fatal("empty list not cached")
+	}
+}
+
+// TestLogRedaction 检查请求日志保留排查所需的字段，同时排除登录凭据、查询参数和未知路径原文。
+func TestLogRedaction(t *testing.T) {
+	var buf strings.Builder
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&buf)
+	// 返回无效的列表数据，触发可预测的上游错误日志。
+	h := offline(func(r *http.Request) (*http.Response, error) { return response(`null`) })
+	call(h, "GET", "/api/doors?token=private-query", "")
+	call(h, "GET", "/private-path", "")
+	web := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil)
+	cookie := &http.Cookie{Name: smsCookie, Value: "private-cookie"}
+	webRequest(web, context.Background(), "login?private-query", loginBody, cookie, "private-view")
+	webRequest(web, context.Background(), "logout", "{}", cookie, "private-view")
+	for _, s := range []string{"private", "13000000000", "012345", "sessionId", "sign="} {
+		if strings.Contains(buf.String(), s) {
+			t.Fatal("sensitive log field", s)
+		}
+	}
+	for _, s := range []string{"GET", "path=/api/doors", "status=502", "duration=", "cache=miss", "error=upstream_error",
+		"path=/api/login status=400", "error=invalid_code", "path=/api/logout status=401", "error=unauthorized"} {
+		if !strings.Contains(buf.String(), s) {
+			t.Fatal("missing log field", s)
+		}
+	}
+}
+
+// TestExpiryWarnings 验证会话临期提醒和明确未过期的提示不会使有效会话失效。
+func TestExpiryWarnings(t *testing.T) {
+	for _, msg := range []string{
+		"会话即将过期", "登录态即将过期", "登录状态未过期", "session is not expired",
+		"登录态即将过期，请重新登录", "会话即将过期，请及时重新登录", "登录凭证即将到期，请重新登录", "session ID is not expired",
+		"登录令牌即将失效，请重新登录", "登录授权未过期", "session token has not expired", "session token will expire soon",
+		"session invalidation", "session_id_expired_at", "sessionexpired", "session isinvalid",
+		"possession expired", "登录到期时间已更新", "登录过期时间已更新", "会话超时时间为半小时",
+		"快要一二三四五六七八九十甲乙到期，请重新登陆", "还没过期，请重新登录",
+	} {
+		f := &fake{t: t, response: `{"code":0,"message":"` + msg + `","data":{"openDoorState":1}}`}
+		h := handler(f)
+		if w := call(h, "POST", "/api/open", input); w.Code != 200 || call(h, "GET", "/api/doors", "").Code != 200 {
+			t.Errorf("valid session rejected for %q", msg)
 		}
 	}
 }
@@ -197,7 +189,13 @@ func TestNestedDoorGroups(t *testing.T) {
 		`{"rows":[{"doorControlId":"1","doorName":"[南门]"}],"groups":"[{\"communityId\":\"42\",\"doorControlId\":2}]","note":null}`: 2,
 	} {
 		var calls atomic.Int32
-		h := doorListHandler(data, &calls)
+		h := offline(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			if strings.HasSuffix(r.URL.Path, "/communityInfo") {
+				return response(`[{"communityId":"42"}]`)
+			}
+			return response(data)
+		})
 		for range 2 {
 			w := call(h, "GET", "/api/doors", "")
 			if w.Code != 200 || strings.Count(w.Body.String(), `"communityId":"42"`) != want {
