@@ -21,6 +21,7 @@ import (
 	"qinlinopen_http_api/internal/qinlin"
 )
 
+// apiToken 优先使用 QINLIN_API_TOKEN，去除首尾空白后为空时从会话 ID 派生令牌。
 func apiToken(sessionID string) string {
 	if token := strings.TrimSpace(os.Getenv("QINLIN_API_TOKEN")); token != "" {
 		return token
@@ -31,6 +32,7 @@ func apiToken(sessionID string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// main 读取本地会话，按命令行选项输出令牌或启动 HTTP 服务并等待退出信号。
 func main() {
 	log.SetOutput(os.Stdout)
 	configDir := flag.String("config", ".", "存放 session.json 的目录")
@@ -73,6 +75,7 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("亲邻 HTTP API 监听 %s", listener.Addr())
+	// 在后台处理请求，让主协程收到退出信号后可以等待在途请求结束。
 	go func() {
 		if err := srv.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal(err)

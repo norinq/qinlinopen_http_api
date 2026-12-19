@@ -10,7 +10,7 @@ Go 模块根目录为 `image/`，运行入口为 `image/main.go`。Go 服务支�
 go run -C image . -config ../config
 ```
 
-`-config` 指定会话目录，默认使用当前工作目录。相对路径以程序工作目录为准，`-C image` 后的 `../config` 指向项目根目录下的 `config/`。启动时自动创建缺失的目录，登录和退出均在这里保存会话。首次通过网页登录需配置短信凭据。也可以在项目根目录编译后运行。
+`-config` 指定会话目录，默认使用当前工作目录。相对路径以程序工作目录为准，`-C image` 后的 `../config` 指向项目根目录下的 `config/`。启动时自动创建缺失的目录，登录和退出均在这里保存会话。首次网页登录使用原客户端内置的短信参数。也可以在项目根目录编译后运行。
 
 ```sh
 CGO_ENABLED=0 go build -C image -trimpath -ldflags="-s -w" -o ../qinlinopen_http_api .
@@ -29,12 +29,15 @@ export QINLIN_ADDR=127.0.0.1:8080
 
 访问根路径。Go 通过 `go:embed` 内嵌 HTML、CSS 和 JavaScript。入口和 `/assets/` 无账号数据，允许共享缓存 300 秒。Nginx 应对 `/web/`、`/doors`、`/open` 关闭代理缓存及自动重试，保留 no-store，覆盖设置 `X-Forwarded-Proto $scheme`。使用 HTTPS 和独立可信域名。单实例只管理一个亲邻账号，无会话时可申请短信并绑定账号，务必通过代理限制可信访问范围并限流，不要直接暴露给公众。
 
-程序读取配置目录的 `session.json`。缺少文件时在内存生成设备标识，拒绝超过 1 MiB 的文件、重复字段、空白设备标识、标识首尾空白及符号链接。顶层字段按 Go JSON 结构体解码使用的 Unicode 大小写折叠规则查重，避免同一字段被覆盖。保存时拒绝覆盖非普通文件或超过 1 MiB 的已有文件，新写入的内容也不得超过 1 MiB，临时文件同步成功后再原子替换。缺少 sessionId、已过期或已知失效时显示手机号登录。有效性首先依据本地状态，门禁列表或操作返回明确失效时切换到登录页。无主动探测、续期或外部文件热加载。
+程序读取配置目录的 `session.json`。缺少文件时在内存生成设备标识，拒绝超过 1 MiB 的文件、重复字段、空白设备标识、标识首尾空白及符号链接。顶层字段按 Go JSON 结构体解码使用的 Unicode 大小写折叠规则查重，避免同一字段被覆盖。保存时拒绝覆盖非普通文件、无写权限位的文件或超过 1 MiB 的已有文件，新写入的内容也不得超过 1 MiB，临时文件同步成功后再原子替换。可写模式下，缺少 sessionId、已过期或已知失效时显示手机号登录。有效性首先依据本地状态，门禁列表或操作返回明确失效时切换到登录页。无主动探测、续期或外部文件热加载。
+
+启动时检查会话文件和目录的写权限。对已有文件以写模式打开，不截断、不写入。通过在同目录创建并删除空临时文件检查目录能否写入。在 Linux 上，已有会话文件还需与临时文件位于同一挂载下。服务从 [`/proc/self/fdinfo`](https://man7.org/linux/man-pages/man5/proc_pid_fdinfo.5.html) 读取两者的 `mnt_id`。单独挂载的文件即使可写也无法通过重命名原子替换，因此挂载 ID 不同、无法读取或写权限检查失败时进入只读模式。普通请求不重复探测。调整挂载或权限后需重启服务。运行中若失去写权限，保存仍可能返回 `save_failed`。
 
 网页请求携带 `X-Qinlin-Web: 1`。写请求只接受指定的 JSON 字段，字段名区分大小写且不能重复。授权成功的状态查询、登录和浏览器验证响应通过 `X-Qinlin-View` 返回本次登录的标识。每个标签页在内存中保存该值，调用 `/web/doors`、`/web/open` 和 `/web/logout` 时通过同名请求头传回。浏览器共享 Cookie 变更后，旧标签页缺少匹配的标识会收到 409 session_changed，需重新加载，不自动重放操作。原有 Bearer API 无此要求。
 
-- `GET /web/status` 仅返回 active 和 authorized。已有会话的新浏览器在 `POST /web/unlock` 提交 token，通过后加载门禁。短信登录成功的浏览器自动获得权限。签名 Cookie 限定 /web/，有效期 30 天，启用 HttpOnly、SameSite=Strict，HTTPS 下启用 Secure。
-- `POST /web/sms` 提交 phone，服务端每分钟最多申请一次。`POST /web/login` 在申请短信的浏览器中提交相同 phone 和 4 至 8 位 code。服务端检查临时 HttpOnly Cookie，5 分钟内最多提交 3 次。等待短信网关响应时仍可查询登录状态。登录响应必须完整解析。优先采用 sessionId 或 sessionID，仅在两者都缺失时才使用 token。以 data 为第 0 层，遍历超过 12 层、嵌套 JSON 损坏、显式会话标识无效或所选优先级存在不同值时，返回 `login_failed`，保留原会话文件。每次网页登录将新的随机 webId 保存到会话文件并用于 Cookie 签名，防止上游会话 ID 复用时旧浏览器权限恢复。沿用[归档协议](CLIENT.md)，服务端配置 QINLIN_SMS_APP_ID、QINLIN_SMS_APP_SECRET 和 32 位十六进制 QINLIN_AES_KEY。缺少配置时不发送短信。手机号和验证码不写入会话文件。
+- `GET /web/status` 返回 `active`、`authorized` 和 `readOnly`。只读时隐藏短信登录和退出入口，禁止申请短信、提交验证码和退出本地会话，返回 403 `session_read_only`。退出前仍先校验授权和当前视图。有效会话仍可解锁、查询门禁及开门。已有会话的新浏览器在 `POST /web/unlock` 提交 token，通过后加载门禁。短信登录成功的浏览器自动获得权限。签名 Cookie 限定 /web/，有效期 30 天，启用 HttpOnly、SameSite=Strict，HTTPS 下启用 Secure。
+- `POST /web/sms` 提交 phone，服务端每分钟最多申请一次。已取消的请求在更新限流时间前停止，调用短信网关前再次检查取消状态。网关请求失败仍计入一分钟限流，保留上一次成功申请的手机号、浏览器凭据、到期时间和已用验证次数。仅在网关确认受理后替换凭据并开始新的验证周期。
+- `POST /web/login` 在申请短信的浏览器中提交相同 phone 和 4 至 8 位 code。服务端检查临时 HttpOnly Cookie，5 分钟内最多提交 3 次。等待短信网关响应时仍可查询登录状态。登录响应必须完整解析。优先采用 sessionId 或 sessionID，仅在两者都缺失时才使用 token。以 data 为第 0 层，遍历超过 12 层、嵌套 JSON 损坏、显式会话标识无效或所选优先级存在不同值时，返回 `login_failed`，保留原会话文件。每次网页登录将新的随机 webId 保存到会话文件并用于 Cookie 签名，防止上游会话 ID 复用时旧浏览器权限恢复。沿用[归档协议](CLIENT.md)，短信应用 ID、签名密钥和手机号加密密钥固定为 `image/internal/qinlin/login.go` 中的 Go 常量，不读取环境变量。手机号和验证码不写入会话文件。
 - `GET /web/doors`、`POST /web/open` 校验浏览器权限后复用下方原有 API。首次加载多扇门时需手动选择。网页显示名称和编号时去除首尾空白并将连续空白合并为一个空格。重名或名称与其他门禁带编号的标签相同时，附上实际的小区和门禁编号。带编号的标签仍有重名时，全列表加上序号。确认框使用选项的完整文字。刷新和提交均使用原始的两个 ID，原门禁消失时要求重新选择。网页只在 opened 为布尔真时提示请求成功，结果不明时先核实门状态。刷新列表仍使用服务端的五分钟缓存。
 - `POST /web/logout` 提交空对象，清除本服务共享的 sessionId 和过期时间，仅保留设备标识。所有浏览器和 API 随即失去当前会话，不撤销亲邻上游会话。登录或退出使用同目录 0600 临时文件原子替换，保存失败时保留原内存状态。更换会话后重建列表缓存和令牌。显式配置的 API 令牌在下次登录后仍生效。
 
@@ -42,7 +45,7 @@ export QINLIN_ADDR=127.0.0.1:8080
 
 ### 网页版容器部署
 
-在项目根目录创建专用目录。如需复用现有会话，首次启动前将其安全复制为 `config/session.json`，权限 0600。通过私有环境配置传入上述三个短信变量，勿将真实密钥提交到仓库。
+在项目根目录创建专用目录。如需复用现有会话，首次启动前将其安全复制为 `config/session.json`，权限 0600。内置参数随源码和镜像分发。如需更新这三项参数，请修改 Go 常量并重新构建。
 
 ```sh
 mkdir -p -m 700 config
@@ -52,7 +55,7 @@ docker compose -f docker/docker-compose-web.yml up -d --pull always
 docker compose -f docker/docker-compose-web.yml exec qinlin /qinlin -print-api-token
 ```
 
-打开 http://127.0.0.1:8080/ 。网页配置将项目根目录的 `config/` 读写挂载到容器工作目录 `/config`，容器根文件系统保持只读。登录和退出会原子替换 `/config/session.json`，运行用户需具备目录写权限。以下旧版只读挂载仅适合使用已有会话，无法持久化登录和退出。
+打开 http://127.0.0.1:8080/ 。网页配置将项目根目录的 `config/` 读写挂载到容器工作目录 `/config`，容器根文件系统保持只读。登录和退出会原子替换 `/config/session.json`。如需短信登录，请读写挂载整个配置目录，确保运行用户对目录和已有的会话文件均有写权限。单独挂载 `session.json` 时，`:ro` 和 `:rw` 均只支持复用已有会话。
 
 ### 只读会话部署
 
@@ -118,12 +121,17 @@ ID 使用字符串以保留整数精度。开门请求体上限为 4096 字节�
 ## 上游响应和缓存
 
 - HTTP 401、业务码 401 或任一消息字段中的明确失效提示（如“登录令牌已失效”、“登录授权已过期”、`session ID expired` 和 `session token expired`）优先于业务成功和开门状态。进程清空门禁列表并保持会话失效状态，直到网页重新登录或外部更换会话并重启。正在进行的刷新无法恢复已失效的缓存。仅收到“登录态即将过期，请重新登录”等临期提醒时保留当前会话。
-- 至少需要一个业务状态字段。存在 `success` 时必须为布尔真，存在 `code` 时必须为整数 0 或 200 至 299。开门结果还要求 `openDoorState` 为数字 1。上游 JSON 和嵌套 JSON 字符串中的同名重复字段会导致相应对象解析失败。开门响应含冲突状态时返回 open_unconfirmed，不自动重试。
+- 至少需要一个业务状态字段。存在 `success` 时必须为布尔真，存在 `code` 时必须为整数 0 或 200 至 299。仅短信发送接口在 `success` 明确为布尔真时也接受字符串 `"0"` 和 `"200"`。开门结果还要求 `openDoorState` 为数字 1。上游 JSON 和嵌套 JSON 字符串中的同名重复字段会导致相应对象解析失败。开门响应含冲突状态时返回 open_unconfirmed，不自动重试。
 - 小区按 ID 排序，每批最多并发查询 3 个。顶层数组和 `rows`、`list`、`items`、`records`、`data`、`groups` 及门禁查询的 `doors` 列表允许显式空数组和嵌套空分组。名称和编号按普通字段读取。列表中的嵌套 JSON 字符串解析失败或含重复字段时，整次刷新失败。
 - 门禁记录和各级所属分组中的 `communityId` 必须是与查询编号一致的字符串或数字。缺少该字段时沿用查询编号。小区编号冲突、列表中混有无法识别的记录或任一小区查询失败时，不缓存部分结果。
 - 并发请求共享一次刷新。网络查询期间不持有缓存锁，等待方可独立取消。刷新任务有独立的 20 秒超时，即使调用方断开也可继续完成列表查询。会话失效、退出或替换时取消该会话的后台刷新。已取消的请求不再启动新查询，发送上游请求前再次检查取消状态。开门指令仍绑定原始请求，不会自动重试，已发出的请求无法撤回。
-- 请求日志写入标准输出，记录方法、已知路径、状态码、耗时、缓存状态和上游错误类别。缓存状态包括命中、发起刷新、等待刷新和未使用。日志不记录请求头、查询串、请求体或上游响应。
+- 请求日志写入标准输出，记录方法、已知路径、状态码、耗时、缓存状态和上游错误类别。缓存状态包括命中、发起刷新、等待刷新和未使用。日志不记录请求头、查询串、请求体或上游响应正文。`/web/sms` 记录每次请求，`/web/login`、`/web/logout` 和 `/web/unlock` 记录失败请求。这些网页接口的日志仅包含方法、固定路径、状态码、耗时和本地错误类别。
+- 短信请求在等待响应头或读取正文期间超时均记为 `sms_timeout`，另区分取消 `sms_canceled`、网络中断 `sms_network`、响应超过 1 MiB `sms_too_large`、格式异常 `sms_response`、上游 HTTP 错误和业务拒绝 `sms_rejected`。上游 HTTP 429 与本地限流均返回 429 `wait`。`GET /favicon.ico` 直接返回 204。
+
+[网页集成测试](../../image/tests/integration/web_test.go) 的 `recordedSMSSuccess` 记录 2026-12-19 短信网关 HTTP 200 响应中观察到的四个字段。`TestSMSResponse` 和 `TestWebLifecycle` 通过模拟 HTTP 传输回放该响应，验证 `data: null` 时申请成功、登录 Cookie 和后续模拟登录流程。仅短信申请响应来自实测，登录与门禁响应仍为模拟数据。测试不请求真实网关。
 
 从仓库根目录运行 `go test -C image -race ./...` 和 `go vet -C image ./...` 检查实现。详见[离线集成测试](../../image/tests/integration/readme.md)。
 
-已安装 `google-chrome` 时，可在仓库根目录运行 `go test -C image -tags browser -count=1 -run '^TestDoorLabels$' ./tests/integration`，使用模拟数据验证重名、名称含编号后缀及编号显示相同时的选择列表和确认框。测试自动取消确认。
+在 Linux 上运行 `go test -C image -count=1 -v -run '^TestSessionBindMounts$' ./tests/integration`，可在隔离的用户和挂载命名空间中验证读写目录和读写单文件挂载下的状态及模拟短信请求。环境禁止创建命名空间或绑定挂载时，该测试会跳过。
+
+已安装 `google-chrome` 时，可在仓库根目录运行 `go test -C image -tags browser -count=1 -run '^(TestDoorLabels|TestReadOnlyPage)$' ./tests/integration`，使用模拟数据验证只读页面的登录和退出入口、有效会话的门禁面板，以及重名、名称含编号后缀及编号显示相同时的选择列表和确认框。测试自动取消确认。

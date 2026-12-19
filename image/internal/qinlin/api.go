@@ -34,26 +34,32 @@ type requestLog struct {
 	cache, reason string
 }
 
+// WriteHeader 记录请求日志所需的状态码，并将其传递给底层响应。
 func (w *requestLog) WriteHeader(status int) {
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
 }
 
+// Unwrap 返回底层响应写入器，供 HTTP 控制器访问其原有能力。
 func (w *requestLog) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// NewHandler 为指定会话创建使用 Bearer 令牌鉴权的门禁查询和开门接口。
 func NewHandler(session Session, token string, transport http.RoundTripper) http.Handler {
 	_, h := newAPI(session, token, transport)
 	return h
 }
 
+// newAPI 同时返回会话状态和 HTTP 处理器，供网页服务在切换账号时一起替换。
 func newAPI(session Session, token string, transport http.RoundTripper) (*api, http.Handler) {
 	a := &api{client: client{session, &http.Client{
 		Transport: transport, Timeout: 15 * time.Second,
+		// 保留重定向响应，避免向新地址重复提交上游请求。
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /doors", a.list)
 	mux.HandleFunc("POST /open", a.open)
+	// 统一校验令牌、限制处理时间，并将日志中的未知路径替换为固定值。
 	return a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		record := &requestLog{ResponseWriter: w, status: 200, cache: "-", reason: "-"}
@@ -62,6 +68,7 @@ func newAPI(session Session, token string, transport http.RoundTripper) (*api, h
 		if path != "/doors" && path != "/open" {
 			path = "unknown"
 		}
+		// 请求结束时记录最终状态，包括鉴权失败等提前返回的情况。
 		defer func() {
 			log.Printf("method=%q path=%s status=%d duration=%s cache=%s error=%s", r.Method, path, record.status, time.Since(start), record.cache, record.reason)
 		}()
@@ -77,13 +84,15 @@ func newAPI(session Session, token string, transport http.RoundTripper) (*api, h
 	})
 }
 
+// reply 设置 HTTP 状态码，并将响应正文编码为 UTF-8 JSON。
 func reply(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(body)
 }
 
-// invalidateLocked also prevents a concurrent refresh from restoring stale data.
+// invalidateLocked 将会话标记为失效，清空缓存并取消在途刷新，防止旧结果重新写入。
+// 调用方必须持有 a.mu。
 func (a *api) invalidateLocked() {
 	if a.refreshing != nil {
 		a.refreshing.cancel()
@@ -93,6 +102,7 @@ func (a *api) invalidateLocked() {
 	a.validUntil = time.Time{}
 }
 
+// refreshDoors 在锁外查询门禁，写入结果前复查会话有效性，最后通知所有等待者。
 func (a *api) refreshDoors(ctx context.Context, f *refresh) {
 	defer f.cancel()
 	doors, err := a.client.doors(ctx)
@@ -110,6 +120,8 @@ func (a *api) refreshDoors(ctx context.Context, f *refresh) {
 	close(f.done)
 }
 
+// load 返回有效缓存，未命中时发起或等待同一次刷新。
+// 调用方可以独立取消等待，刷新任务保留自己的超时限制。
 func (a *api) load(ctx context.Context, record *requestLog) ([]Door, error) {
 	if ctx.Err() != nil {
 		return nil, failed
@@ -151,6 +163,7 @@ func (a *api) load(ctx context.Context, record *requestLog) ([]Door, error) {
 	}
 }
 
+// upstreamError 记录上游错误类别并返回 502，确认会话失效时同时清除缓存。
 func (a *api) upstreamError(w http.ResponseWriter, err error) {
 	if err == expired {
 		a.mu.Lock()
@@ -161,6 +174,7 @@ func (a *api) upstreamError(w http.ResponseWriter, err error) {
 	reply(w, 502, map[string]string{"error": err.Error()})
 }
 
+// doors 获取当前会话的门禁列表。返回 false 时已写入错误响应，调用方应停止处理。
 func (a *api) doors(w http.ResponseWriter, r *http.Request) ([]Door, bool) {
 	doors, err := a.load(r.Context(), w.(*requestLog))
 	if err != nil {
@@ -170,14 +184,15 @@ func (a *api) doors(w http.ResponseWriter, r *http.Request) ([]Door, bool) {
 	return doors, true
 }
 
+// list 将当前会话的授权门禁列表写入 doors 字段。
 func (a *api) list(w http.ResponseWriter, r *http.Request) {
 	if doors, ok := a.doors(w, r); ok {
 		reply(w, 200, map[string][]Door{"doors": doors})
 	}
 }
 
-// Each request field must occur exactly once. Struct decoding would
-// silently accept duplicate keys and case-insensitive aliases.
+// readFields 按精确字段名读取最多 4096 字节的单个 JSON 对象。
+// 每读到一个非空白字符串就从 fields 中删除对应项，以拒绝重复、未知和缺失字段。
 func readFields(w http.ResponseWriter, r *http.Request, fields map[string]*string) bool {
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
@@ -202,6 +217,7 @@ func readFields(w http.ResponseWriter, r *http.Request, fields map[string]*strin
 	return err == nil && tok == json.Delim('}') && len(fields) == 0 && d.Decode(new(any)) == io.EOF
 }
 
+// open 按小区和门禁编号核对权限后提交一次开门请求。已有请求执行时返回 409。
 func (a *api) open(w http.ResponseWriter, r *http.Request) {
 	var community, doorID string
 	if !readFields(w, r, map[string]*string{"communityId": &community, "doorControlId": &doorID}) {

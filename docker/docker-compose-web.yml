@@ -4,9 +4,6 @@ services:
     user: "${QINLIN_UID:-65532}:${QINLIN_GID:-65532}"
     environment:
       QINLIN_API_TOKEN: "${QINLIN_API_TOKEN:-}"
-      QINLIN_SMS_APP_ID: "${QINLIN_SMS_APP_ID:-}"
-      QINLIN_SMS_APP_SECRET: "${QINLIN_SMS_APP_SECRET:-}"
-      QINLIN_AES_KEY: "${QINLIN_AES_KEY:-}"
     ports:
       - "127.0.0.1:${QINLIN_PORT:-8080}:8080"
     working_dir: /config

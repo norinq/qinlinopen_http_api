@@ -16,6 +16,7 @@ import (
 	"time"
 )
 
+// buildService 将服务编译到测试专用临时目录，返回目录和可执行文件路径。
 func buildService(t *testing.T) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -27,8 +28,10 @@ func buildService(t *testing.T) (string, string) {
 	return dir, bin
 }
 
+// TestDefaultToken 验证默认令牌随会话变化、同一会话可重复生成，并且显式令牌优先。
 func TestDefaultToken(t *testing.T) {
 	dir, bin := buildService(t)
+	// 写入指定测试会话，在独立进程中读取该会话与环境配置对应的令牌。
 	read := func(id, env string) string {
 		t.Helper()
 		b, err := json.Marshal(map[string]string{"deviceId": "device", "sessionId": id})
@@ -61,6 +64,7 @@ func TestDefaultToken(t *testing.T) {
 	}
 }
 
+// TestConfigDir 验证相对配置路径以进程工作目录为基准，且与指向同一目录的绝对路径等效。
 func TestConfigDir(t *testing.T) {
 	dir, bin := buildService(t)
 	work := filepath.Join(dir, "image")
@@ -83,6 +87,7 @@ func TestConfigDir(t *testing.T) {
 	}
 }
 
+// TestShutdown 等待临时服务开始监听，发送 SIGTERM 并确认进程在超时前正常退出。
 func TestShutdown(t *testing.T) {
 	dir, bin := buildService(t)
 	if err := os.WriteFile(filepath.Join(dir, "session.json"), []byte(`{"deviceId":"test","sessionId":"test"}`), 0600); err != nil {
