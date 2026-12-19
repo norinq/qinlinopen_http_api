@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -18,14 +19,18 @@ func main() {
 	log.SetOutput(os.Stdout)
 	configDir := flag.String("config", ".", "存放 session.json 的目录")
 	flag.Parse()
+	port := os.Getenv("HTTP_PORT")
+	if port == "" {
+		port = "8080"
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		log.Fatal("HTTP_PORT 必须是 0 到 65535 之间的整数")
+	}
 	sessionPath, session, err := LoadSession(*configDir)
 	if err != nil {
 		log.Fatal(err)
 	}
-	addr := os.Getenv("QINLIN_ADDR")
-	if addr == "" {
-		addr = "127.0.0.1:8080"
-	}
+	addr := ":" + port
 	srv := NewHTTPServer(addr, sessionPath, session)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -33,7 +38,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("亲邻 HTTP API 监听 %s，未启用本地访问认证，请限制访问范围", listener.Addr())
+	log.Printf("亲邻 HTTP API 监听 %s", listener.Addr())
 	// 在后台处理请求，让主协程收到退出信号后可以等待在途请求结束。
 	go func() {
 		if err := srv.Serve(listener); !errors.Is(err, http.ErrServerClosed) {

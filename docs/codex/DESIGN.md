@@ -14,13 +14,15 @@ go run -C image/src . -config ../../config
 
 ```sh
 CGO_ENABLED=0 go build -C image/src -trimpath -ldflags="-s -w" -o ../../qinlinopen_http_api .
-export QINLIN_ADDR=127.0.0.1:8080
+export HTTP_PORT=8080
 ./qinlinopen_http_api -config config
 ```
 
+`HTTP_PORT` 只填写端口号，默认 8080，设为 0 时由系统分配空闲端口。本机和容器均监听所有网卡。旧版 `QINLIN_ADDR` 不再生效，迁移时请将原端口填入 `HTTP_PORT`，并通过防火墙限制访问范围。Compose 的 `QINLIN_PORT` 单独控制宿主机发布端口，默认映射到容器的 8080 端口。若更改容器内端口，需同步调整端口映射。
+
 ## 反向代理与访问控制
 
-Go 服务不验证本地 API Token，已移除 `-print-api-token`、`QINLIN_API_TOKEN` 和 `/api/unlock`。任何可直连后端的调用方都能使用当前账号的门禁。默认监听 127.0.0.1:8080，容器也只向宿主机回环地址发布端口。请限制容器网络访问，并在反向代理上保护网页、静态资源和全部 API。亲邻会话只由服务端保存和使用。
+Go 服务不验证本地 API Token，已移除 `-print-api-token`、`QINLIN_API_TOKEN` 和 `/api/unlock`。任何可直连后端的调用方都能使用当前账号的门禁。服务默认监听 `:8080`，两份 Compose 配置仅向宿主机回环地址发布端口。请限制容器网络访问，并在反向代理上保护网页、静态资源和全部 API。亲邻会话只由服务端保存和使用。
 
 以下示例放在独立 HTTPS 站点的 Nginx server 中。将 `REPLACE_WITH_RANDOM_TOKEN` 换成高熵随机值，也可使用多级路径。访问入口以 `/` 结尾，例如 `/home/entry/`。代理把入口前缀去掉再转发，后端始终从 `/` 提供服务。网页使用相对地址，脚本和接口自动解析为 `/home/entry/assets/login.js` 和 `/home/entry/api/doors` 等路径。入口缺少末尾斜杠时应由代理重定向到带斜杠的地址。
 
@@ -37,11 +39,11 @@ location ^~ /REPLACE_WITH_RANDOM_TOKEN/ {
 location / { return 404; }
 ```
 
-脚本直接请求前缀下的 `api/doors` 或 `api/open?communityId=42&doorControlId=8`，无需 Authorization 头。后者会真实开门。路径凭据可能出现在浏览器历史、访问日志和监控中，勿公开链接，检查各层日志脱敏，泄露后更换前缀。网页响应使用 `Referrer-Policy: no-referrer`。避免其他站点或代理规则直接转发到后端。连接亲邻服务器仍使用 HTTPS。
+脚本直接请求前缀下的 `api/doors` 或 `api/open?communityId=42&doorControlId=7`，无需 Authorization 头。后者会真实开门。路径凭据可能出现在浏览器历史、访问日志和监控中，勿公开链接，检查各层日志脱敏，泄露后更换前缀。网页响应使用 `Referrer-Policy: no-referrer`。避免其他站点或代理规则直接转发到后端。连接亲邻服务器仍使用 HTTPS。
 
 ## 网页与登录
 
-访问根路径打开网页。Go 按需读取静态文件，编译时不内嵌网页。启动时优先使用 `QINLIN_WEB_DIR` 指定的目录，未设置时依次查找工作目录下的 `image/src/web/`、`src/web/` 和 `web/`。从仓库根目录、`image/` 或 `image/src/` 启动均可直接访问。单独部署二进制时，请随程序复制 [image/src/web/](../../image/src/web/) 中的三个文件，或由反向代理直接提供这些资源。文件缺失时相应页面返回 404，API 仍可独立使用。
+访问根路径打开网页。Go 按需读取静态文件，编译时不内嵌网页。启动时优先使用可执行文件同级的 `web/` 目录，目录不存在时依次查找工作目录下的 `image/src/web/`、`src/web/` 和 `web/`。从仓库根目录、`image/` 或 `image/src/` 启动均可直接访问。单独部署二进制时，请将 [image/src/web/](../../image/src/web/) 整个目录复制到可执行文件旁，或由反向代理直接提供这些资源。文件缺失时相应页面返回 404，API 仍可独立使用。
 
 | 访问路径 | 文件 | 浏览器与反向代理的缓存时间 |
 | --- | --- | --- |
@@ -71,6 +73,8 @@ location / { return 404; }
 
 两份 Compose 配置均使用 `ghcr.io/norinq/qinlinopen_http_api:latest`。首次部署前需在默认分支手动运行 BuildImage 或等待定时发布成功。普通分支推送只触发检查，推送版本标签不会更新 `latest`。
 
+镜像和两份 Compose 配置均默认以 `1000:1000` 运行。Compose 可通过 `QINLIN_UID` 和 `QINLIN_GID` 分别覆盖用户和组。升级时，若已有挂载文件仍归 `65532:65532` 所有，请显式设置这两个变量以沿用原身份。
+
 ### 网页版容器部署
 
 在项目根目录创建专用目录。如需复用现有会话，首次启动前将其安全复制为 `config/session.json`，权限 0600。内置参数随源码和镜像分发。如需更新这三项参数，请修改 Go 常量并重新构建。
@@ -85,7 +89,7 @@ docker compose -f docker/docker-compose-web.yml up -d --pull always
 
 ### 只读会话部署
 
-容器构建固定使用 `golang:1.27.5`，先对应用源码运行 `go vet ./src`，再静态编译。镜像使用多阶段构建，运行层基于 `scratch`，包含程序、CA 根证书和 `/web/` 下的三个静态文件。镜像指定 `QINLIN_WEB_DIR=/web`，切换工作目录到 `/app` 或 `/config` 都不影响网页。镜像不包含会话文件。下例以会话文件所有者的身份运行。
+容器构建固定使用 `golang:1.27.5`，先对应用源码运行 `go vet ./src`，再静态编译。镜像使用多阶段构建，运行层基于 `scratch`，包含程序、CA 根证书和 `/web/` 下的三个静态文件。程序 `/qinlin` 自动定位同级的 `/web/`，切换工作目录到 `/app` 或 `/config` 都不影响网页。镜像不包含会话文件。下例以当前用户身份运行，请确保该用户能读取会话文件。
 
 ```sh
 docker build -t qinlin-api ./image
@@ -98,8 +102,8 @@ docker run --rm --name qinlin-api \
 
 - `image/src/` 下的 `main.go`、`api.go`、`client.go` 和 `web.go` 同属 `main` 包，静态文件位于 `web/`。Go 无法直接导入可执行程序的 `main` 包，`image/tests/integration/` 通过三个相对符号链接 `source_*_test.go` 编译同一份业务源码。检出仓库时需保留符号链接。
 - `image/` 是 Go 模块根目录，也是本地构建和 GitHub Actions 使用的 Docker 构建上下文。根目录的 `session.json` 仅在运行时使用。
-- `image/.dockerignore` 从构建上下文排除 `tests/` 和 `src/*_test.go`。Dockerfile 只需要 `go.mod`、应用源码及网页资源，集成测试由 CI 的 Go 任务独立执行。运行阶段使用非 root 用户。
-- `docker/docker-compose-testing.yml` 使用只读根文件系统，并将项目根目录已有的普通文件 `session.json` 只读挂载到容器。没有该文件时不会自动创建目录。宿主机绑定 127.0.0.1，端口由 `QINLIN_PORT` 指定，默认 8080。默认 UID 和 GID 均为 65532。对于权限为 0600 的文件，使用其所有者的 UID 和 GID。
+- `image/.dockerignore` 从构建上下文排除 `tests/` 和 `src/*_test.go`。Dockerfile 只需要 `go.mod`、应用源码及网页资源，集成测试由 CI 的 Go 任务独立执行。最终阶段直接从构建上下文复制 `src/web/` 到 `/web/`，仅修改网页资源时可复用 Go 检查和编译缓存。运行阶段使用非 root 用户。
+- `docker/docker-compose-testing.yml` 使用只读根文件系统，并将项目根目录已有的普通文件 `session.json` 只读挂载到容器。没有该文件时不会自动创建目录。宿主机绑定 127.0.0.1，端口由 `QINLIN_PORT` 指定，默认 8080。对于权限为 0600 的文件，使用其所有者的 UID 和 GID。
 
 在 Linux 项目根目录中执行以下命令。Compose 测试服务使用实际会话，启动本身不会发送开门请求。
 
@@ -127,7 +131,7 @@ docker compose -f docker/docker-compose-testing.yml down
 | 方法与路径 | 输入 | 成功响应示例 |
 | --- | --- | --- |
 | GET /api/doors | 无 | `{"doors":[{"communityId":"42","doorControlId":"7","communityName":"示例小区","doorName":"南门"}]}` |
-| GET /api/open?communityId=42&doorControlId=8 | 原始小区 ID 和门禁 ID，无请求体 | `{"opened":true}` |
+| GET /api/open?communityId=42&doorControlId=7 | 原始小区 ID 和门禁 ID，无请求体 | `{"opened":true}` |
 | POST /api/open | JSON 对象 `{"communityId":"42","doorControlId":"7"}` | `{"opened":true}` |
 
 GET 开门使用同一条 `GET /api/doors` 记录的 `communityId` 和 `doorControlId`。两个查询参数各传一次，顺序不限，按 URL 解码后的字符串精确匹配。缺少、空白、重复或多余参数、旧版 `door` 下标以及携带请求体均返回 400。两个 ID 未匹配同一扇授权门禁时返回 404。列表顺序变化不影响开门目标。HEAD 探测返回 405。GET 也会实际开门，客户端和代理应禁用预取、缓存和自动重试。
@@ -137,7 +141,7 @@ POST 的两个 ID 使用字符串以保留整数精度。开门请求体上限�
 | HTTP 状态 | error | 调用方处理 |
 | --- | --- | --- |
 | 401 | unauthorized | 确认服务已登录，网页重新加载以获取 Cookie |
-| 400 | invalid_door | 检查 GET 的 door 参数或 POST 的两个字符串 ID |
+| 400 | invalid_door | 检查 `communityId` 和 `doorControlId`，GET 用查询参数，POST 用 JSON 字符串字段 |
 | 404 | door_not_found | 核对账号门禁列表及缓存时间 |
 | 409 | open_in_progress | 已有开门请求执行中，先确认门状态 |
 | 502 | session_expired | 网页重新登录，或更换有效亲邻会话并重启 |
@@ -146,7 +150,7 @@ POST 的两个 ID 使用字符串以保留整数精度。开门请求体上限�
 
 ## 请求生命周期
 
-- `image/src/main.go` 解析启动参数，调用会话加载和服务构造函数，负责监听端口和优雅退出。
+- `image/src/main.go` 解析启动参数，调用会话加载和服务构造函数，负责监听端口和优雅退出。启动成功时只记录服务名称和实际监听地址。
 - `image/src/api.go` 配置 HTTP 服务，注册本地 API 路由，检查会话和网页请求来源、输入检查、并发控制、日志和响应。登录或退出成功后，按新会话更新门禁处理器。
 - `image/src/web.go` 定位外置网页目录，注册首页、样式、脚本和图标路由，设置静态资源缓存和内容安全策略。
 - `image/src/client.go` 负责上游签名、HTTP 请求及响应解析，管理短信验证、登录、会话文件读写、会话切换和门禁缓存。首次查询或开门按需获取门禁列表，成功后缓存 5 分钟，最长不超过本地会话到期时间。授权变化可能延迟反映到列表，最终授权由上游判断。缓存命中时开门只调用一次上游开门接口。未单独探测会话。只有上游业务成功且状态为数字 1 才返回成功，实际门状态仍需现场确认。
@@ -162,7 +166,7 @@ POST 的两个 ID 使用字符串以保留整数精度。开门请求体上限�
 
 ## 上游响应和缓存
 
-- HTTP 401、业务码 401 或任一消息字段中的明确失效提示（如“会话已到期”、“登录令牌已失效”、“登录授权已过期”、`session ID expired` 和 `session token expired`）优先于业务成功和开门状态。进程清空门禁列表并保持会话失效状态，直到网页重新登录或外部更换会话并重启。正在进行的刷新无法恢复已失效的缓存。仅收到“登录态即将过期，请重新登录”等临期提醒、“登录过期时间已更新”等时间说明时保留当前会话。英文匹配接受 `user_session_expired`，排除 `possession expired` 等其他单词中的片段。
+- HTTP 401、业务码 401 或任一消息字段中的明确失效提示（如“会话已到期”、“登录令牌已失效”、“登录授权已过期”、`session ID expired` 和 `session token expired`）优先于业务成功和开门状态。进程清空门禁列表并保持会话失效状态，直到网页重新登录或外部更换会话并重启。正在进行的刷新无法恢复已失效的缓存。“请重新登录”“您需要重新登陆”等明确指令会使会话失效。仅收到“无需重新登录”“已重新登录成功”等说明、“登录态即将过期，请重新登录”等临期提醒、“登录过期时间已更新”等时间说明时保留当前会话。英文匹配接受 `user_session_expired`，排除 `possession expired` 等其他单词中的片段。
 - 至少需要一个业务状态字段。存在 `success` 时必须为布尔真，存在 `code` 时必须为整数 0 或 200 至 299。仅短信发送接口在 `success` 明确为布尔真时也接受字符串 `"0"` 和 `"200"`。开门结果还要求 `openDoorState` 为数字 1。上游 JSON 和嵌套 JSON 字符串中的同名重复字段会导致相应对象解析失败。开门响应含冲突状态时返回 open_unconfirmed，不自动重试。
 - 小区按 ID 排序，每批最多并发查询 3 个。顶层数组和 `rows`、`list`、`items`、`records`、`data`、`groups` 及门禁查询的 `doors` 列表允许显式空数组和嵌套空分组。名称和编号按普通字段读取。列表中的嵌套 JSON 字符串解析失败或含重复字段时，整次刷新失败。
 - 门禁记录和各级所属分组中的 `communityId` 必须是与查询编号一致的字符串或数字。缺少该字段时沿用查询编号。小区编号冲突、列表中混有无法识别的记录或任一小区查询失败时，不缓存部分结果。

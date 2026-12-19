@@ -36,12 +36,18 @@ docker compose -f docker/docker-compose-web.yml up -d --pull always
 curl -sS http://127.0.0.1:8080/api/doors
 ```
 
-**调用下列任一接口都会实际开门。** GET 按当前 `doors` 数组从 0 编号，`door=0` 为第一扇门，`door=1` 为第二扇门。列表顺序可能变化，固定目标建议用 POST，两个 ID 取自同一条记录。
+**GET 和 POST 都会发送实际开门指令，任选一种即可。** 从 `doors` 列表中找到目标门禁，用同一条记录的 `communityId` 和 `doorControlId` 替换示例中的 `42` 和 `7`。
 
 | 方法 | 路径 | 请求体 |
 | --- | --- | --- |
-| GET | `/api/open?door=0` | 无 |
+| GET | `/api/open?communityId=42&doorControlId=7` | 无 |
 | POST | `/api/open` | `{"communityId":"42","doorControlId":"7"}` |
+
+在 Bash 中使用 GET 时，用单引号包住完整 URL，避免 `&` 被解释为后台执行符。
+
+```sh
+curl -sS 'http://127.0.0.1:8080/api/open?communityId=42&doorControlId=7'
+```
 
 成功返回 `{"opened":true}`。超时或结果不明时先核实门状态，避免重复发送。
 

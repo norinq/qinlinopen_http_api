@@ -144,13 +144,42 @@ func expiryWarning(s string) bool {
 	return false
 }
 
+// reloginRequired 只接受明确的重新登录指令，排除“无需重新登录”和“重新登录成功”等说明。
+func reloginRequired(s string) bool {
+	if !strings.Contains(s, "重新登") {
+		return false
+	}
+	for s != "" {
+		i := strings.IndexAny(s, "，。！？；：,!?;:\r\n")
+		clause := s
+		if i < 0 {
+			s = ""
+		} else {
+			_, size := utf8.DecodeRuneInString(s[i:])
+			clause, s = s[:i], s[i+size:]
+		}
+		if before, after, ok := strings.Cut(clause, "请"); ok && !strings.HasSuffix(before, "申") {
+			clause = after
+		}
+		clause = strings.TrimSpace(skipWord(strings.TrimSpace(clause), "您", "当前账号", "账号"))
+		clause = strings.TrimSpace(skipWord(clause, "需要", "需", "必须", "立即", "及时", "先"))
+		rest := skipWord(clause, "重新登录", "重新登陆")
+		if rest != clause {
+			switch strings.TrimSpace(rest) {
+			case "", "后再试", "后重试", "后再操作", "后继续", "后继续操作":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // sessionExpired 检查两个消息字段中的会话失效提示，避免将临期提醒当成已过期。
 func sessionExpired(message, msg string) bool {
 	if loginError(message) || loginError(msg) {
 		return true
 	}
-	relogin := strings.Contains(message, "重新登录") || strings.Contains(message, "重新登陆") ||
-		strings.Contains(msg, "重新登录") || strings.Contains(msg, "重新登陆")
+	relogin := reloginRequired(message) || reloginRequired(msg)
 	return relogin && !expiryWarning(message) && !expiryWarning(msg)
 }
 

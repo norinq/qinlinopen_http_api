@@ -29,6 +29,13 @@ func response(data string) (*http.Response, error) {
 // TestNoRetry 验证开门响应异常或会话失效时只发送一次指令，并检查失效后不再访问上游。
 func TestNoRetry(t *testing.T) {
 	for body, want := range map[string]string{
+		`{"code":500,"message":"账号需要重新登录"}`:                                             "session_expired",
+		`{"code":500,"msg":"请您先重新登录后再操作。"}`:                                             "session_expired",
+		`{"code":401,"msg":"已重新登录成功"}`:                                                  "session_expired",
+		`{"code":0,"message":"无需重新登录","msg":"登录已失效"}`:                                   "session_expired",
+		`{"code":0,"message":"已重新登录成功","msg":"请重新登陆后再试！"}`:                              "session_expired",
+		`{"code":500,"msg":"您需要重新登录"}`:                                                  "session_expired",
+		`{"code":500,"msg":"无需重新登录"}`:                                                   "open_unconfirmed",
 		`{"code":401,"msg":"app:test"}`:                                                 "session_expired",
 		`{"code":500,"message":"登录已过期"}`:                                                "session_expired",
 		`{"code":500,"message":"session ID expired"}`:                                   "session_expired",
@@ -166,9 +173,11 @@ func TestLogRedaction(t *testing.T) {
 	}
 }
 
-// TestExpiryWarnings 验证会话临期提醒和明确未过期的提示不会使有效会话失效。
+// TestExpiryWarnings 验证临期提醒、无需登录和登录成功提示不会使有效会话失效。
 func TestExpiryWarnings(t *testing.T) {
 	for _, msg := range []string{
+		"无需重新登录", "不需要重新登陆", "您无需重新登录。", "不必重新登录", "无需申请重新登录",
+		"已重新登录成功", "重新登陆成功", "重新登录已完成", "无需重新登录，请继续使用",
 		"会话即将过期", "登录态即将过期", "登录状态未过期", "session is not expired",
 		"登录态即将过期，请重新登录", "会话即将过期，请及时重新登录", "登录凭证即将到期，请重新登录", "session ID is not expired",
 		"登录令牌即将失效，请重新登录", "登录授权未过期", "session token has not expired", "session token will expire soon",
@@ -178,8 +187,10 @@ func TestExpiryWarnings(t *testing.T) {
 	} {
 		f := &fake{t: t, response: `{"code":0,"message":"` + msg + `","data":{"openDoorState":1}}`}
 		h := handler(f)
-		if w := call(h, "POST", "/api/open", input); w.Code != 200 || call(h, "GET", "/api/doors", "").Code != 200 {
-			t.Errorf("valid session rejected for %q", msg)
+		opened := call(h, "POST", "/api/open", input)
+		list := call(h, "GET", "/api/doors", "")
+		if opened.Code != 200 || list.Code != 200 || f.opens != 1 || f.lists != 1 {
+			t.Errorf("valid session rejected for %q: open=%d list=%d opens=%d lists=%d", msg, opened.Code, list.Code, f.opens, f.lists)
 		}
 	}
 }

@@ -7,10 +7,13 @@ import (
 	"path/filepath"
 )
 
-// webDir 优先使用部署指定的目录，默认兼容从仓库根目录、image 目录和 Go 模块目录启动。
+// webDir 优先查找程序旁的网页目录，兼容容器切换工作目录和本地源码启动。
 func webDir() string {
-	if dir := os.Getenv("QINLIN_WEB_DIR"); dir != "" {
-		return dir
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Join(filepath.Dir(exe), "web")
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return dir
+		}
 	}
 	for _, dir := range []string{"image/src/web", "src/web"} {
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {

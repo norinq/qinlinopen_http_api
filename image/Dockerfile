@@ -2,7 +2,6 @@ FROM --platform=$BUILDPLATFORM golang:1.27.5 AS build
 WORKDIR /build
 COPY go.mod ./
 COPY src/*.go src/
-COPY src/web/ src/web/
 RUN go vet ./src
 ARG TARGETOS
 ARG TARGETARCH
@@ -12,9 +11,9 @@ RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" GOARM="${TARGETVARIANT#v
 FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /qinlin /qinlin
-COPY --from=build /build/src/web/ /web/
+COPY src/web/ /web/
 WORKDIR /app
-ENV QINLIN_ADDR=:8080 QINLIN_WEB_DIR=/web
+ENV HTTP_PORT=8080
 EXPOSE 8080
-USER 65532:65532
+USER 1000:1000
 ENTRYPOINT ["/qinlin"]

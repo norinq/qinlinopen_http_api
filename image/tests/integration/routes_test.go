@@ -106,9 +106,26 @@ func TestDoorBrowserChecks(t *testing.T) {
 	}
 }
 
+// changeWebWorkingDir 在测试结束后恢复原目录，兼容 Go 1.22。
+func changeWebWorkingDir(t *testing.T, dir string) {
+	t.Helper()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(old); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 // TestStaticAssets 核对对外提供的三个文件、浏览器和共享缓存策略及条件请求。
 func TestStaticAssets(t *testing.T) {
-	t.Setenv("QINLIN_WEB_DIR", "../../src/web")
+	changeWebWorkingDir(t, "../..")
 	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil)
 	if w := call(h, "GET", "/favicon.ico", ""); w.Code != 204 {
 		t.Errorf("favicon: %d", w.Code)
@@ -146,8 +163,11 @@ func TestStaticAssets(t *testing.T) {
 
 // TestStaticFilesOnDemand 验证缺少网页时 API 可用，静态文件按需读取且不开放整个目录。
 func TestStaticFilesOnDemand(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("QINLIN_WEB_DIR", dir)
+	changeWebWorkingDir(t, t.TempDir())
+	dir := "web"
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil)
 	if w := call(h, "GET", "/", ""); w.Code != 404 || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("missing page served or cached")

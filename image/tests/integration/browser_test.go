@@ -224,7 +224,7 @@ func browserPage(t *testing.T, fixture string) string {
 // browserPageAt 模拟代理只剥离入口前缀，不重写 Cookie 或网页内容。
 func browserPageAt(t *testing.T, fixture, prefix string) string {
 	t.Helper()
-	t.Setenv("QINLIN_WEB_DIR", "../../src/web")
+	changeWebWorkingDir(t, "../..")
 	// 每个浏览器测试独立保存会话，将所有上游调用交给模拟传输层。
 	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{DeviceID: "device"},
 		loginTransport{&fake{t: t, response: `{"code":0,"data":{"openDoorState":1}}`}})
