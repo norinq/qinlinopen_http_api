@@ -1,4 +1,4 @@
-package integration
+package main
 
 import (
 	"crypto/md5"
@@ -9,8 +9,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"qinlinopen_http_api/internal/qinlin"
 )
 
 const input = `{"communityId":"42","doorControlId":"9007199254740993"}`
@@ -61,7 +59,7 @@ func (f *fake) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // handler 使用与模拟上游匹配的设备、会话和令牌创建门禁处理器。
 func handler(f *fake) http.Handler {
-	return qinlin.NewHandler(qinlin.Session{ID: "app:test+", DeviceID: "device"}, "secret", f)
+	return NewHandler(Session{ID: "app:test+", DeviceID: "device"}, "secret", f)
 }
 
 // call 携带测试用 Bearer 令牌在进程内发起请求，返回完整的响应记录。
@@ -78,18 +76,28 @@ func TestOpen(t *testing.T) {
 	f := &fake{t: t, response: `{"success":true,"data":"{\"openDoorState\":1}"}`}
 	h := handler(f)
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("POST", "/open", strings.NewReader(input)))
-	if w.Code != 401 || call(h, "GET", "/open", "").Code != 405 || call(h, "POST", "/open", input+input).Code != 400 || f.lists != 0 {
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/open", strings.NewReader(input)))
+	if w.Code != 401 || call(h, "GET", "/api/open", "").Code != 405 {
 		t.Fatal("invalid request accepted")
 	}
-	w = call(h, "GET", "/doors", "")
+	for _, body := range []string{
+		input + input,
+		`{"communityId":"99",` + input[1:],
+		`{"DoorControlID":"other",` + input[1:],
+		`{"doorControlId":null,` + input[1:],
+	} {
+		if w := call(h, "POST", "/api/open", body); w.Code != 400 || f.lists != 0 || f.opens != 0 {
+			t.Fatalf("invalid door request %s: status=%d lists=%d opens=%d", body, w.Code, f.lists, f.opens)
+		}
+	}
+	w = call(h, "GET", "/api/doors", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "南门") {
 		t.Fatal(w.Body.String())
 	}
-	if call(h, "POST", "/open", strings.Replace(input, "42", "43", 1)).Code != 404 || f.opens != 0 {
+	if call(h, "POST", "/api/open", strings.Replace(input, "42", "43", 1)).Code != 404 || f.opens != 0 {
 		t.Fatal("unknown door accepted")
 	}
-	w = call(h, "POST", "/open", input)
+	w = call(h, "POST", "/api/open", input)
 	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"opened":true}` || f.opens != 1 || f.lists != 1 {
 		t.Fatal(w.Body.String(), f)
 	}
@@ -101,13 +109,13 @@ func TestConcurrentOpen(t *testing.T) {
 	h := handler(f)
 	done := make(chan int, 1)
 	// 让第一条指令停在模拟上游，直到并发请求得到响应。
-	go func() { done <- call(h, "POST", "/open", input).Code }()
+	go func() { done <- call(h, "POST", "/api/open", input).Code }()
 	select {
 	case <-f.started:
 	case code := <-done:
 		t.Fatalf("first call returned %d", code)
 	}
-	second := call(h, "POST", "/open", input)
+	second := call(h, "POST", "/api/open", input)
 	close(f.release)
 	if <-done != 200 || second.Code != 409 || f.opens != 1 {
 		t.Fatal(second.Code, f.opens)

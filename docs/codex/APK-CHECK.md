@@ -1,6 +1,6 @@
 # 亲邻开门 Android 参数核对
 
-2026-12-19 对照 `origin/ref` 的 `qinlin_open.py` 与当前 `image/internal/qinlin/login.go`，确认两处的短信应用 ID、短信签名密钥与手机号加密密钥逐项一致。以下两个 APK 保存在本地 `reference/`，已由现有 Git 忽略规则排除。
+2026-12-19 对照 `origin/ref` 的 `qinlin_open.py` 与当时的 `image/internal/qinlin/login.go`（现已合并到 `image/src/client.go`），确认两处的短信应用 ID、短信签名密钥与手机号加密密钥逐项一致。以下两个 APK 保存在本地 `reference/`，已由现有 Git 忽略规则排除。
 
 | 文件及下载页 | 清单 versionCode | 文件 SHA-256 |
 |---|---:|---|

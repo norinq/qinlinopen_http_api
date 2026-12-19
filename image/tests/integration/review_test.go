@@ -1,4 +1,4 @@
-package integration
+package main
 
 import (
 	"bytes"
@@ -8,8 +8,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-
-	"qinlinopen_http_api/internal/qinlin"
 )
 
 type transportFunc func(*http.Request) (*http.Response, error)
@@ -19,7 +17,7 @@ func (fn transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { ret
 
 // offline 为自定义上游响应创建带有固定测试会话的离线 API。
 func offline(fn transportFunc) http.Handler {
-	return qinlin.NewHandler(qinlin.Session{ID: "private-session", DeviceID: "private-device"}, "secret", fn)
+	return NewHandler(Session{ID: "private-session", DeviceID: "private-device"}, "secret", fn)
 }
 
 // response 将给定的 JSON 片段放入业务成功响应的 data 字段。
@@ -57,13 +55,13 @@ func TestNoRetry(t *testing.T) {
 	} {
 		f := &fake{t: t, response: body}
 		h := handler(f)
-		w := call(h, "POST", "/open", input)
+		w := call(h, "POST", "/api/open", input)
 		if w.Code != 502 || !strings.Contains(w.Body.String(), want) || strings.Contains(w.Body.String(), "app:test") || f.opens != 1 {
 			t.Errorf("upstream %s: status=%d body=%s opens=%d", body, w.Code, w.Body, f.opens)
 			continue
 		}
 		if want == "session_expired" {
-			for method, path := range map[string]string{"GET": "/doors", "POST": "/open"} {
+			for method, path := range map[string]string{"GET": "/api/doors", "POST": "/api/open"} {
 				w = call(h, method, path, input)
 				if w.Code != 502 || !strings.Contains(w.Body.String(), want) || f.lists != 1 || f.opens != 1 {
 					t.Fatal(w.Code, w.Body.String())
@@ -94,7 +92,7 @@ func TestInvalidListNotCached(t *testing.T) {
 			}
 		})
 		for i, want := range []int{502, 502, 200, 200} {
-			w := call(h, "GET", "/doors", "")
+			w := call(h, "GET", "/api/doors", "")
 			if i == 0 && calls.Load() != 1 {
 				t.Fatalf("requested doors for invalid communities: %s", data)
 			}
@@ -116,26 +114,16 @@ func TestLogRedaction(t *testing.T) {
 	defer log.SetOutput(old)
 	// 返回无效的列表数据，触发可预测的上游错误日志。
 	h := offline(func(r *http.Request) (*http.Response, error) { return response(`null`) })
-	call(h, "GET", "/doors?token=private-query", "")
+	call(h, "GET", "/api/doors?token=private-query", "")
 	call(h, "GET", "/private-path", "")
 	for _, s := range []string{"private", "secret", "sessionId", "sign="} {
 		if strings.Contains(buf.String(), s) {
 			t.Fatal("sensitive log field", s)
 		}
 	}
-	for _, s := range []string{"GET", "path=/doors", "status=502", "duration=", "cache=miss", "error=upstream_error"} {
+	for _, s := range []string{"GET", "path=/api/doors", "status=502", "duration=", "cache=miss", "error=upstream_error"} {
 		if !strings.Contains(buf.String(), s) {
 			t.Fatal("missing log field", s)
-		}
-	}
-}
-
-// TestAmbiguousDoorRequest 验证重复、大小写不符或为 null 的门禁字段会在访问上游前被拒绝。
-func TestAmbiguousDoorRequest(t *testing.T) {
-	for _, prefix := range []string{`"communityId":"99",`, `"DoorControlID":"other",`, `"doorControlId":null,`} {
-		f := &fake{t: t}
-		if w := call(handler(f), "POST", "/open", "{"+prefix+input[1:]); w.Code != 400 || f.lists != 0 || f.opens != 0 {
-			t.Errorf("ambiguous request reached backend: %d", w.Code)
 		}
 	}
 }
@@ -149,7 +137,7 @@ func TestExpiryWarnings(t *testing.T) {
 	} {
 		f := &fake{t: t, response: `{"code":0,"message":"` + msg + `","data":{"openDoorState":1}}`}
 		h := handler(f)
-		if w := call(h, "POST", "/open", input); w.Code != 200 || call(h, "GET", "/doors", "").Code != 200 {
+		if w := call(h, "POST", "/api/open", input); w.Code != 200 || call(h, "GET", "/api/doors", "").Code != 200 {
 			t.Errorf("valid session rejected for %q", msg)
 		}
 	}
@@ -189,7 +177,7 @@ func TestDoorListIntegrity(t *testing.T) {
 		var calls atomic.Int32
 		h := doorListHandler(data, &calls)
 		for range 2 {
-			if w := call(h, "GET", "/doors", ""); w.Code != 502 {
+			if w := call(h, "GET", "/api/doors", ""); w.Code != 502 {
 				t.Errorf("accepted invalid list %s", data)
 			}
 		}
@@ -211,7 +199,7 @@ func TestNestedDoorGroups(t *testing.T) {
 		var calls atomic.Int32
 		h := doorListHandler(data, &calls)
 		for range 2 {
-			w := call(h, "GET", "/doors", "")
+			w := call(h, "GET", "/api/doors", "")
 			if w.Code != 200 || strings.Count(w.Body.String(), `"communityId":"42"`) != want {
 				t.Errorf("nested groups %s: %d %s", data, w.Code, w.Body)
 			}

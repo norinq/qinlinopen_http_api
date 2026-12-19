@@ -24,13 +24,13 @@ jobs:
           cache: false
       - name: Check formatting
         run: |
-          files=$(gofmt -l main.go internal tests)
+          files=$(gofmt -l src tests)
           if [ -n "$files" ]; then
             echo "$files"
             exit 1
           fi
       - run: go vet ./...
-      - run: go test -race -shuffle=on -count=1 ./...
+      - run: go test -race -shuffle=on -count=1 ./tests/...
   image:
     runs-on: ubuntu-latest
     steps:
@@ -42,7 +42,9 @@ jobs:
           dockerfile: image/Dockerfile
           failure-threshold: warning
       - name: Validate Compose
-        run: docker compose -f docker/docker-compose-testing.yml config --quiet
+        run: |
+          docker compose -f docker/docker-compose-testing.yml config --quiet
+          docker compose -f docker/docker-compose-web.yml config --quiet
       - uses: docker/setup-buildx-action@v4
       - name: Build all targets without publishing
         uses: docker/build-push-action@v7
@@ -72,9 +74,15 @@ jobs:
             -p 127.0.0.1:8080:8080 \
             --mount "type=bind,src=$session,dst=/app/session.json,readonly" qinlin:ci
           trap 'docker logs qinlin-ci; docker stop -t 30 qinlin-ci' EXIT
-          curl -sS --retry 5 --retry-connrefused --max-time 5 -o /dev/null http://127.0.0.1:8080/doors
+          base=http://127.0.0.1:8080
+          curl -fsS --retry 5 --retry-connrefused --max-time 5 -o /dev/null "$base/"
+          curl -fsS --max-time 5 -o /dev/null "$base/assets/login.css"
+          curl -fsS --max-time 5 "$base/assets/login.js" | grep -Fq 'fetch("/api/"'
+          curl -fsS --max-time 5 -H 'X-Qinlin-Web: 1' "$base/api/status" |
+            jq -e '.active == false and .readOnly == true'
+          test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$base/doors")" = 404
           status=$(curl -sS --max-time 5 \
             -o "$RUNNER_TEMP/response.json" -w '%{http_code}' \
-            -H "Authorization: Bearer $token" http://127.0.0.1:8080/doors)
+            -H "Authorization: Bearer $token" "$base/api/doors")
           test "$status" = 502
           jq -e '.error == "session_expired"' "$RUNNER_TEMP/response.json"

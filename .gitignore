@@ -2,6 +2,8 @@ session.json
 .session-*
 /qinlinopen_http_api
 /image/qinlinopen_http_api
+/image/src/qinlinopen_http_api
+/image/src/src
 
 # codex
 AGENTS.md

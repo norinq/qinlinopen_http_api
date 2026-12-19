@@ -1,6 +1,6 @@
 //go:build go1.25
 
-package integration
+package main
 
 import (
 	"context"
@@ -12,8 +12,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"qinlinopen_http_api/internal/qinlin"
 )
 
 // TestSMSResend 验证重发失败仍受限流且保留原验证凭据、有效期和尝试次数，重发成功才替换凭据。
@@ -27,7 +25,7 @@ func TestSMSResend(t *testing.T) {
 				ctx := context.Background()
 				sends, logins := 0, 0
 				// 固定登录后的访问令牌，便于单独检查短信验证状态。
-				h := qinlin.NewWeb(path, qinlin.Session{DeviceID: "test"}, func(string) string { return "secret" },
+				h := NewWeb(path, Session{DeviceID: "test"}, func(string) string { return "secret" },
 					// 区分短信和登录请求，按场景模拟受理、拒绝或限流并分别计数。
 					transportFunc(func(r *http.Request) (*http.Response, error) {
 						if strings.HasSuffix(r.URL.Path, "/login") {
@@ -112,11 +110,11 @@ func TestRefreshAndCancellation(t *testing.T) {
 		done := make(chan int, 2)
 		for range 2 {
 			// 并发查询同一列表，各自报告响应状态。
-			go func() { done <- call(h, "GET", "/doors", "").Code }()
+			go func() { done <- call(h, "GET", "/api/doors", "").Code }()
 		}
 		synctest.Wait()
 		ctx, cancel := context.WithCancel(context.Background())
-		r := httptest.NewRequest("GET", "/doors", nil).WithContext(ctx)
+		r := httptest.NewRequest("GET", "/api/doors", nil).WithContext(ctx)
 		r.Header.Set("Authorization", "Bearer secret")
 		w := httptest.NewRecorder()
 		cancel()
@@ -129,11 +127,11 @@ func TestRefreshAndCancellation(t *testing.T) {
 			t.Fatal("refresh not shared")
 		}
 		time.Sleep(4 * time.Minute)
-		if call(h, "GET", "/doors", "").Code != 200 || calls.Load() != 1 {
+		if call(h, "GET", "/api/doors", "").Code != 200 || calls.Load() != 1 {
 			t.Fatal("miss before expiry")
 		}
 		time.Sleep(time.Minute)
-		if call(h, "GET", "/doors", "").Code != 200 || calls.Load() != 2 {
+		if call(h, "GET", "/api/doors", "").Code != 200 || calls.Load() != 2 {
 			t.Fatal("stale cache")
 		}
 	})
@@ -149,7 +147,7 @@ func TestUpstreamTimeout(t *testing.T) {
 			return nil, r.Context().Err()
 		})
 		start := time.Now()
-		w := call(h, "GET", "/doors", "")
+		w := call(h, "GET", "/api/doors", "")
 		if w.Code != 502 || time.Since(start) != 15*time.Second {
 			t.Fatal(w.Code, time.Since(start))
 		}
@@ -173,11 +171,11 @@ func TestBatchFailureAndRecovery(t *testing.T) {
 			}
 			return response(`[{"doorControlId":7}]`)
 		})
-		if call(h, "GET", "/doors", "").Code != 502 {
+		if call(h, "GET", "/api/doors", "").Code != 502 {
 			t.Fatal("partial list accepted")
 		}
 		start := time.Now()
-		w := call(h, "GET", "/doors", "")
+		w := call(h, "GET", "/api/doors", "")
 		if w.Code != 200 || strings.Count(w.Body.String(), "doorControlId") != 4 || lists.Load() != 2 || time.Since(start) != 2*time.Second {
 			t.Fatal(w.Code, w.Body.String(), time.Since(start))
 		}
@@ -204,17 +202,17 @@ func TestExpiryDuringRefresh(t *testing.T) {
 				return response(`[{"doorControlId":"9007199254740993"}]`)
 			}
 		})
-		if call(h, "GET", "/doors", "").Code != 200 {
+		if call(h, "GET", "/api/doors", "").Code != 200 {
 			t.Fatal("initial load failed")
 		}
 		time.Sleep(5*time.Minute - time.Second)
 		opened := make(chan *httptest.ResponseRecorder, 1)
 		// 在后台使用即将到期的缓存发起开门，让前台继续触发列表刷新。
-		go func() { opened <- call(h, "POST", "/open", input) }()
+		go func() { opened <- call(h, "POST", "/api/open", input) }()
 		synctest.Wait()
 		time.Sleep(time.Second)
-		refreshed := call(h, "GET", "/doors", "")
-		for _, w := range []*httptest.ResponseRecorder{<-opened, refreshed, call(h, "GET", "/doors", "")} {
+		refreshed := call(h, "GET", "/api/doors", "")
+		for _, w := range []*httptest.ResponseRecorder{<-opened, refreshed, call(h, "GET", "/api/doors", "")} {
 			if w.Code != 502 || !strings.Contains(w.Body.String(), "session_expired") {
 				t.Fatal(w.Code, w.Body.String())
 			}
@@ -243,12 +241,12 @@ func TestCanceledRequestDoesNotStartWork(t *testing.T) {
 			}
 		})
 		for _, warm := range []bool{false, true} {
-			if warm && call(h, "GET", "/doors", "").Code != 200 {
+			if warm && call(h, "GET", "/api/doors", "").Code != 200 {
 				t.Fatal("cache warm-up failed")
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
-			r := httptest.NewRequest("POST", "/open", strings.NewReader(input)).WithContext(ctx)
+			r := httptest.NewRequest("POST", "/api/open", strings.NewReader(input)).WithContext(ctx)
 			r.Header.Set("Authorization", "Bearer secret")
 			w := httptest.NewRecorder()
 			before := calls.Load()

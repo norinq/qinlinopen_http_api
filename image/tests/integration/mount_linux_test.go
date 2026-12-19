@@ -1,4 +1,4 @@
-package integration
+package main
 
 import (
 	"context"
@@ -10,8 +10,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-
-	"qinlinopen_http_api/internal/qinlin"
 )
 
 // TestSessionBindMounts 验证读写挂载整个目录时可以申请短信，单独挂载会话文件时须在本地拒绝申请。
@@ -56,13 +54,13 @@ func TestSessionBindMounts(t *testing.T) {
 			}
 			t.Fatal(err)
 		}
-		s, err := qinlin.ReadSession(path)
+		s, err := ReadSession(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		calls := 0
 		// 固定测试令牌并统计模拟网关调用，确认只读模式不会发出短信请求。
-		h := qinlin.NewWeb(path, s, func(string) string { return "test" }, transportFunc(func(*http.Request) (*http.Response, error) {
+		h := NewWeb(path, s, func(string) string { return "test" }, transportFunc(func(*http.Request) (*http.Response, error) {
 			calls++
 			return response("null")
 		}))
