@@ -111,7 +111,7 @@ func TestRecordedDoors(t *testing.T) {
 // TestRecordedOpen 两种本地调用方式各自回放一次同一份脱敏开门响应。
 func TestRecordedOpen(t *testing.T) {
 	for _, tc := range []struct{ method, path, body string }{
-		{"GET", "/api/open?door=0", ""},
+		{"GET", "/api/open?communityId=42&doorControlId=8", ""},
 		{"POST", "/api/open", `{"communityId":"42","doorControlId":"8"}`},
 	} {
 		t.Run(tc.method, func(t *testing.T) {

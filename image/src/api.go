@@ -83,35 +83,37 @@ func newAPI(c *client, browserAuth func(http.ResponseWriter, *http.Request) bool
 		start := time.Now()
 		record := &requestLog{ResponseWriter: w, status: 200, cache: "-", reason: "-"}
 		w = record
-		path := r.URL.Path
-		if path != "/api/doors" && path != "/api/open" {
-			path = "unknown"
+		logPath := r.URL.Path
+		if logPath != "/api/doors" && logPath != "/api/open" {
+			logPath = "unknown"
 		}
 		// 请求结束时记录最终状态，包括鉴权失败等提前返回的情况。
 		defer func() {
-			log.Printf("method=%q path=%s status=%d duration=%s cache=%s error=%s", r.Method, path, record.status, time.Since(start), record.cache, record.reason)
+			log.Printf("method=%q path=%s status=%d duration=%s cache=%s error=%s", r.Method, logPath, record.status, time.Since(start), record.cache, record.reason)
 		}()
 		w.Header().Set("Cache-Control", "no-store")
 		if c.session.ID == "" {
 			reply(w, 401, errorResponse{"unauthorized"})
 			return
 		}
-		// 预取不能触发门禁操作，即使请求同时带有完整的网页凭据。
-		if len(r.Header.Values("Sec-Purpose")) != 0 || len(r.Header.Values("Purpose")) != 0 {
-			webError(w, 403, "forbidden")
-			return
-		}
-		if len(r.Header.Values("X-Qinlin-Web")) != 0 {
-			if browserAuth == nil {
+		// GET 开门由反向代理控制入口，不按浏览器请求特征分类。
+		if r.Method != http.MethodGet || r.URL.Path != "/api/open" {
+			if len(r.Header.Values("Sec-Purpose")) != 0 || len(r.Header.Values("Purpose")) != 0 {
 				webError(w, 403, "forbidden")
 				return
 			}
-			if !browserAuth(w, r) {
+			if len(r.Header.Values("X-Qinlin-Web")) != 0 {
+				if browserAuth == nil {
+					webError(w, 403, "forbidden")
+					return
+				}
+				if !browserAuth(w, r) {
+					return
+				}
+			} else if !directRequest(r) {
+				webError(w, 403, "forbidden")
 				return
 			}
-		} else if !directRequest(r) {
-			webError(w, 403, "forbidden")
-			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
@@ -197,19 +199,22 @@ func readFields(w http.ResponseWriter, r *http.Request, fields map[string]*strin
 	return err == io.EOF
 }
 
-// open 按列表下标或小区和门禁编号选择授权门禁，两种方式共用开门锁。
+// open 按原始小区和门禁编号选择授权门禁，两种方式共用开门锁。
 func (a *api) open(w http.ResponseWriter, r *http.Request) {
 	var community, doorID string
-	var index uint64
 	switch r.Method {
 	case http.MethodGet:
-		raw, ok := strings.CutPrefix(r.URL.RawQuery, "door=")
-		n, err := strconv.ParseUint(raw, 10, 64)
-		if !ok || err != nil || r.ContentLength != 0 {
+		// 仅接受两个查询参数，保留原始字符串，避免大整数精度损失。
+		if r.ContentLength != 0 || strings.Count(r.URL.RawQuery, "&") != 1 {
 			reply(w, 400, errorResponse{"invalid_door"})
 			return
 		}
-		index = n
+		query := r.URL.Query()
+		community, doorID = query.Get("communityId"), query.Get("doorControlId")
+		if strings.TrimSpace(community) == "" || strings.TrimSpace(doorID) == "" {
+			reply(w, 400, errorResponse{"invalid_door"})
+			return
+		}
 	case http.MethodPost:
 		if !readFields(w, r, map[string]*string{"communityId": &community, "doorControlId": &doorID}) {
 			reply(w, 400, errorResponse{"invalid_door"})
@@ -230,9 +235,8 @@ func (a *api) open(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	for i, door := range doors {
-		if (r.Method == http.MethodGet && uint64(i) == index) ||
-			(r.Method == http.MethodPost && door.Community == community && door.ID == doorID) {
+	for _, door := range doors {
+		if door.Community == community && door.ID == doorID {
 			if err := a.client.open(r.Context(), door.Community, door.ID); err != nil {
 				upstreamError(w, err)
 				return

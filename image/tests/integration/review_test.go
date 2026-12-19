@@ -71,8 +71,12 @@ func TestNoRetry(t *testing.T) {
 			continue
 		}
 		if want == "session_expired" {
-			for method, path := range map[string]string{"GET": "/api/doors", "POST": "/api/open"} {
-				w = call(h, method, path, input)
+			for _, req := range []struct{ method, path, body string }{
+				{"GET", getOpenPath, ""},
+				{"GET", "/api/doors", ""},
+				{"POST", "/api/open", input},
+			} {
+				w = call(h, req.method, req.path, req.body)
 				if w.Code != 502 || !strings.Contains(w.Body.String(), want) || f.lists != 1 || f.opens != 1 {
 					t.Fatal(w.Code, w.Body.String())
 				}
@@ -143,6 +147,7 @@ func TestLogRedaction(t *testing.T) {
 	// 返回无效的列表数据，触发可预测的上游错误日志。
 	h := offline(func(r *http.Request) (*http.Response, error) { return response(`null`) })
 	call(h, "GET", "/api/doors?token=private-query", "")
+	call(h, "GET", "/api/open?communityId=private-community&doorControlId=private-door", "")
 	call(h, "GET", "/private-path", "")
 	web := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil)
 	cookie := &http.Cookie{Name: smsCookie, Value: "private-cookie"}
@@ -153,7 +158,7 @@ func TestLogRedaction(t *testing.T) {
 			t.Fatal("sensitive log field", s)
 		}
 	}
-	for _, s := range []string{"GET", "path=/api/doors", "status=502", "duration=", "cache=miss", "error=upstream_error",
+	for _, s := range []string{"GET", "path=/api/doors", "path=/api/open status=502", "duration=", "cache=miss", "error=upstream_error",
 		"path=/api/login status=400", "error=invalid_code", "path=/api/logout status=401", "error=unauthorized"} {
 		if !strings.Contains(buf.String(), s) {
 			t.Fatal("missing log field", s)

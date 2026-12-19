@@ -10,6 +10,7 @@ import (
 	"testing"
 )
 
+const getOpenPath = "/api/open?communityId=42&doorControlId=9007199254740993"
 const input = `{"communityId":"42","doorControlId":"9007199254740993"}`
 
 type fake struct {
@@ -108,22 +109,22 @@ func TestConcurrentOpen(t *testing.T) {
 		t.Fatalf("first call returned %d", code)
 	}
 	second := call(h, "POST", "/api/open", input)
-	indexed := call(h, "GET", "/api/open?door=0", "")
+	get := call(h, "GET", getOpenPath, "")
 	close(f.release)
-	if <-done != 200 || second.Code != 409 || indexed.Code != 409 || f.opens != 1 {
-		t.Fatal(second.Code, f.opens)
+	if <-done != 200 || second.Code != 409 || get.Code != 409 || f.opens != 1 {
+		t.Fatalf("concurrent POST=%d GET=%d opens=%d", second.Code, get.Code, f.opens)
 	}
 }
 
-// TestOpenByIndex 用逆序的上游数据核对下标以对外列表顺序为准。
-func TestOpenByIndex(t *testing.T) {
+// TestOpenByID 验证 GET 用原始编号匹配门禁，参数和列表顺序不影响目标。
+func TestOpenByID(t *testing.T) {
 	var opened []string
 	lists := 0
 	h := offline(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
 		case "/api/app/user/v2/communityInfo":
 			lists++
-			return response(`[{"communityId":"42"}]`)
+			return response(`[{"communityId":"42"},{"communityId":"44"}]`)
 		case "/api/app/user/v2/queryUserDoorByCacheNew":
 			return response(`[{"doorControlId":"8","name":"B"},{"doorControlId":"7","name":"A"}]`)
 		case "/api/open/doorcontrol/v2/open":
@@ -135,24 +136,36 @@ func TestOpenByIndex(t *testing.T) {
 			return response("null")
 		}
 	})
-	if call(h, "HEAD", "/api/open?door=0", "").Code != 405 {
+	const target = "/api/open?communityId=42&doorControlId=7"
+	if call(h, "HEAD", target, "").Code != 405 {
 		t.Fatal("HEAD request accepted")
 	}
-	for _, query := range []string{"", "?door=", "?door=-1", "?door=1.5", "?door=0&door=1", "?door=0&x=1", "?door=18446744073709551616"} {
-		if w := call(h, "GET", "/api/open"+query, ""); w.Code != 400 {
+	for _, query := range []string{
+		"", "door=0", "communityId=42", "doorControlId=7",
+		"communityId=&doorControlId=7", "communityId=42&doorControlId=%20",
+		"communityId=42&doorControlId=%zz", "communityId=42&doorControlId=7&door=0",
+		"communityId=42&communityId=42&doorControlId=7", "communityId=42&doorControlId=7&doorControlId=8",
+		"communityId=42&doorControlId=7&x=1", "communityId=42&doorControlId=7&%",
+	} {
+		if w := call(h, "GET", "/api/open?"+query, ""); w.Code != 400 {
 			t.Errorf("%s returned %d", query, w.Code)
 		}
 	}
-	if call(h, "GET", "/api/open?door=0", input).Code != 400 || lists != 0 || len(opened) != 0 {
+	if call(h, "GET", target, input).Code != 400 || lists != 0 || len(opened) != 0 {
 		t.Fatal("invalid request accepted or reached upstream")
 	}
-	for _, index := range []string{"0", "1"} {
-		w := call(h, "GET", "/api/open?door="+index, "")
+	for _, path := range []string{"/api/open?doorControlId=8&communityId=42", target, "/api/open?communityId=44&doorControlId=%37"} {
+		w := call(h, "GET", path, "")
 		if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"opened":true}` || w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("door=%s: %d %s", index, w.Code, w.Body)
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body)
 		}
 	}
-	if call(h, "GET", "/api/open?door=2", "").Code != 404 || lists != 1 || strings.Join(opened, ",") != "42/7,42/8" {
+	for _, query := range []string{"communityId=43&doorControlId=7", "communityId=42&doorControlId=0", "communityId=42&doorControlId=07"} {
+		if w := call(h, "GET", "/api/open?"+query, ""); w.Code != 404 {
+			t.Errorf("%s returned %d", query, w.Code)
+		}
+	}
+	if lists != 1 || strings.Join(opened, ",") != "42/8,42/7,44/7" {
 		t.Fatalf("lists=%d opened=%v", lists, opened)
 	}
 }

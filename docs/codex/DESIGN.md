@@ -37,7 +37,7 @@ location ^~ /REPLACE_WITH_RANDOM_TOKEN/ {
 location / { return 404; }
 ```
 
-脚本直接请求前缀下的 `api/doors` 或 `api/open?door=0`，无需 Authorization 头。后者会真实开门。路径凭据可能出现在浏览器历史、访问日志和监控中，勿公开链接，检查各层日志脱敏，泄露后更换前缀。网页响应使用 `Referrer-Policy: no-referrer`。避免其他站点或代理规则直接转发到后端。连接亲邻服务器仍使用 HTTPS。
+脚本直接请求前缀下的 `api/doors` 或 `api/open?communityId=42&doorControlId=8`，无需 Authorization 头。后者会真实开门。路径凭据可能出现在浏览器历史、访问日志和监控中，勿公开链接，检查各层日志脱敏，泄露后更换前缀。网页响应使用 `Referrer-Policy: no-referrer`。避免其他站点或代理规则直接转发到后端。连接亲邻服务器仍使用 HTTPS。
 
 ## 网页与登录
 
@@ -61,7 +61,7 @@ location / { return 404; }
 
 浏览器从历史记录恢复页面时重新查询登录状态。状态查询遇到网络故障时保留原选择并禁用开门，点击“重新加载”后再次核对。只有前后两次的登录标识相同且非空，才按小区和门禁编号恢复原选择。切换账号后默认选中第一项，恢复过程不发送开门指令。
 
-网页请求携带 `X-Qinlin-Web: 1`。写请求只接受指定的 JSON 字段，字段名区分大小写且不能重复。有效会话的状态查询和登录响应通过 `X-Qinlin-View` 返回本次登录的标识。每个标签页在内存中保存该值，调用 `/api/doors`、`/api/open` 和 `/api/logout` 时通过同名请求头传回。浏览器共享 Cookie 变更后，旧标签页缺少匹配的标识会收到 409 session_changed，需重新加载，不自动重放操作。脚本直接调用门禁接口 无此要求。
+网页请求携带 `X-Qinlin-Web: 1`。写请求只接受指定的 JSON 字段，字段名区分大小写且不能重复。有效会话的状态查询和登录响应通过 `X-Qinlin-View` 返回本次登录的标识。每个标签页在内存中保存该值，调用 `GET /api/doors`、`POST /api/open` 和 `POST /api/logout` 时通过同名请求头传回。浏览器共享 Cookie 变更后，旧标签页缺少匹配的标识会收到 409 session_changed，需重新加载，不自动重放操作。脚本直接调用门禁接口无此要求。
 
 - `GET /api/status` 返回 `active`、`authorized` 和 `readOnly`。只读时隐藏短信登录和退出入口，禁止申请短信、提交验证码和退出本地会话，返回 403 `session_read_only`。退出前仍先校验授权和当前视图。已有有效会话时直接签发 Cookie 并加载门禁，兼容字段 `authorized` 与 `active` 相同。签名 Cookie 限定在当前入口的 API 目录，有效期 30 天，启用 HttpOnly、SameSite=Strict，HTTPS 下启用 Secure。
 - `POST /api/sms` 提交 phone，服务端每分钟最多申请一次。网页在申请成功后按截止时间计算 60 秒倒计时，仅更新重发按钮，后台暂停后按实际剩余时间显示。已取消的请求在更新限流时间前停止，调用短信网关前再次检查取消状态。网关请求失败仍计入一分钟限流，保留上一次成功申请的手机号、浏览器凭据、到期时间和已用验证次数。仅在网关确认受理后替换凭据并开始新的验证周期。
@@ -119,15 +119,18 @@ docker compose -f docker/docker-compose-testing.yml down
 
 ## 接口约定
 
-网页与外部客户端使用相同的门禁 URL、请求体和响应，共享列表缓存和并发开门限制。脚本无需本地令牌。网页使用 `X-Qinlin-Web: 1`、签名 Cookie 和 `X-Qinlin-View`，只接受缺省或单个 `same-origin` 的 `Sec-Fetch-Site`。已登录时，带 [`Sec-Purpose`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Purpose) 或 `Purpose` 的门禁请求统一返回 403，即使网页凭据有效也不执行。未带网页标记时，若请求含 `Origin`、`Referer`、[Fetch Metadata](https://www.w3.org/TR/fetch-metadata/) 中的 `Sec-Fetch-Site`、`Sec-Fetch-Mode`、`Sec-Fetch-Dest`、`Sec-Fetch-User` 任一项，或含新旧登录、短信 Cookie 或视图标识，也返回 403。其他反向代理 Cookie 不影响脚本调用。浏览器请使用网页按钮。响应禁止缓存。
+网页与外部客户端使用相同的门禁 URL、请求体和响应，共享列表缓存和并发开门限制。脚本无需本地令牌。网页使用 `X-Qinlin-Web: 1`、签名 Cookie 和 `X-Qinlin-View`，只接受缺省或单个 `same-origin` 的 `Sec-Fetch-Site`。静态网页仅通过按钮提交 `POST /api/open`，不提供 GET 开门链接。响应禁止缓存。
+
+- `GET /api/open` 的入口访问由反向代理控制。服务端按请求方法和路径识别该接口，日志只记录路径，不记录查询串中的两个 ID。服务端不检查浏览器来源、资源类型、预取标记、Cookie、网页标记或标签页视图。只要请求通过代理、服务端会话有效且提供匹配的两个 ID，跨站请求、图片加载、预取和刷新均可能实际开门。
+- `GET /api/doors` 与 `POST /api/open` 拒绝带 `Sec-Purpose` 或 `Purpose` 的请求。带网页标记时校验来源、签名 Cookie 和标签页视图。未带标记时，若含 `Origin`、`Referer`、`X-Qinlin-View`、`Sec-Fetch-Site`、`Sec-Fetch-Mode`、`Sec-Fetch-Dest`、`Sec-Fetch-User` 任一请求头或新旧登录、短信 Cookie，返回 403。其他反向代理 Cookie 不影响脚本调用。
 
 | 方法与路径 | 输入 | 成功响应示例 |
 | --- | --- | --- |
 | GET /api/doors | 无 | `{"doors":[{"communityId":"42","doorControlId":"7","communityName":"示例小区","doorName":"南门"}]}` |
-| GET /api/open?door=0 | door 为从 0 开始的门禁列表下标，无请求体 | `{"opened":true}` |
+| GET /api/open?communityId=42&doorControlId=8 | 原始小区 ID 和门禁 ID，无请求体 | `{"opened":true}` |
 | POST /api/open | JSON 对象 `{"communityId":"42","doorControlId":"7"}` | `{"opened":true}` |
 
-GET 开门仅接受一个 `door` 参数，值为非负十进制整数。按当前 `GET /api/doors` 响应中 `doors` 数组的顺序，`door=0` 打开第一扇门，`door=1` 打开第二扇门。超出列表范围返回 404。HEAD 探测返回 405。列表刷新或更换账号后下标可能变化，固定目标建议使用 POST。GET 也会实际开门，客户端和代理应禁用预取、缓存和自动重试。
+GET 开门使用同一条 `GET /api/doors` 记录的 `communityId` 和 `doorControlId`。两个查询参数各传一次，顺序不限，按 URL 解码后的字符串精确匹配。缺少、空白、重复或多余参数、旧版 `door` 下标以及携带请求体均返回 400。两个 ID 未匹配同一扇授权门禁时返回 404。列表顺序变化不影响开门目标。HEAD 探测返回 405。GET 也会实际开门，客户端和代理应禁用预取、缓存和自动重试。
 
 POST 的两个 ID 使用字符串以保留整数精度。开门请求体上限为 4096 字节，拒绝重复字段、大小写不符的字段、未知字段、空白 ID 和多个 JSON 值。服务按小区和门禁 ID 的组合核对账号列表。每个进程同时只处理一次开门，完成后再次调用会产生新指令。
 
@@ -200,7 +203,7 @@ go test -C image -count=1 -v -run '^TestRecordedDoors$' ./tests/integration
 
 [开门通信记录](../../image/tests/integration/testdata/open.json) 保存脱敏请求和响应。设备、会话、小区、门禁、物业电话和其他业务明细使用示例值，动态参数使用占位符。编号与离线列表中的第一扇示例门对应。
 
-`TestRecordedOpen` 使用模拟传输分别回放 GET 序号和 POST 双 ID 开门，核对两次列表查询及单次开门的请求顺序、参数、请求头、空正文和成功响应。运行以下命令无需真实会话，不会触发门禁。
+`TestRecordedOpen` 使用模拟传输分别回放 GET 查询参数和 POST JSON 请求体指定同一对原始 ID 开门，核对两次列表查询及单次开门的请求顺序、参数、请求头、空正文和成功响应。运行以下命令无需真实会话，不会触发门禁。
 
 ```sh
 go test -C image -count=1 -v -run '^TestRecordedOpen$' ./tests/integration

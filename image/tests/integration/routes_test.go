@@ -11,14 +11,14 @@ import (
 	"time"
 )
 
-// TestDoorBrowserChecks 确保网页请求不能绕过来源和视图检查。
+// TestDoorBrowserChecks 核对列表和 POST 的网页校验，GET 开门不按浏览器标记拦截。
 func TestDoorBrowserChecks(t *testing.T) {
 	f := &fake{t: t, response: `{"code":0,"data":{"openDoorState":1}}`}
 	s := Session{ID: "app:test+", DeviceID: "device"}
 	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), s, f)
 	state := webRequest(h, context.Background(), "status", "", nil, "")
 	cookie, view := state.Result().Cookies()[0], state.Header().Get("X-Qinlin-View")
-	for _, tc := range []struct {
+	cases := []struct {
 		name   string
 		cookie bool
 		header http.Header
@@ -27,37 +27,49 @@ func TestDoorBrowserChecks(t *testing.T) {
 		{"缺少网页标记", true, http.Header{"X-Qinlin-View": {view}}, 403},
 		{"跨站请求", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Sec-Fetch-Site": {"cross-site"}}, 403},
 		{"缺少视图", true, http.Header{"X-Qinlin-Web": {"1"}, "Sec-Fetch-Site": {"same-origin"}}, 409},
-		{"只有 Cookie", true, http.Header{}, 403},
-		{"只有短信 Cookie", false, http.Header{"Cookie": {smsCookie + "=pending"}}, 403},
-		{"升级前的网页 Cookie", false, http.Header{"Cookie": {"qinlin_web=old"}}, 403},
 		{"跨站加载", false, http.Header{"Sec-Fetch-Site": {"cross-site"}}, 403},
 		{"跨站来源", false, http.Header{"Origin": {"https://other.example"}}, 403},
+		{"未标记的脚本加载", false, http.Header{"Sec-Fetch-Dest": {"empty"}}, 403},
 		{"只有资源类型", false, http.Header{"Sec-Fetch-Dest": {"image"}}, 403},
-		{"只有导航标记", false, http.Header{"Sec-Fetch-User": {"?1"}}, 403},
-		{"预取", false, http.Header{"Sec-Purpose": {"prefetch"}}, 403},
-		{"带网页凭据的预取", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Sec-Purpose": {"prefetch"}}, 403},
-		{"旧版预取标记", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Purpose": {"prefetch"}}, 403},
+		{"重复站点", false, http.Header{"Sec-Fetch-Site": {"none", "cross-site"}}, 403},
+		{"重复资源类型", false, http.Header{"Sec-Fetch-Dest": {"document", "image"}}, 403},
+		{"外部链接", false, http.Header{"Referer": {"https://other.example/"}}, 403},
 		{"重复网页标记", true, http.Header{"X-Qinlin-Web": {"1", "0"}, "X-Qinlin-View": {view}}, 403},
 		{"重复来源", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Sec-Fetch-Site": {"same-origin", "cross-site"}}, 403},
 		{"重复视图", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view, "old"}}, 409},
-	} {
-		for _, r := range []*http.Request{
+		{"只有 Cookie", true, http.Header{}, 403},
+		{"只有短信 Cookie", false, http.Header{"Cookie": {smsCookie + "=pending"}}, 403},
+		{"升级前的网页 Cookie", false, http.Header{"Cookie": {"qinlin_web=old"}}, 403},
+		{"预取", false, http.Header{"Sec-Purpose": {"prefetch"}}, 403},
+		{"只有导航标记", false, http.Header{"Sec-Fetch-User": {"?1"}}, 403},
+		{"只有导航模式", false, http.Header{"Sec-Fetch-Mode": {"navigate"}}, 403},
+		{"同源导航", false, http.Header{"Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Dest": {"document"}}, 403},
+		{"带网页凭据的预取", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Sec-Purpose": {"prefetch"}, "Sec-Fetch-Dest": {"empty"}}, 403},
+		{"网页预取", true, http.Header{"X-Qinlin-Web": {"1"}, "X-Qinlin-View": {view}, "Purpose": {"prefetch"}}, 403},
+		{"地址栏导航", true, http.Header{"Sec-Fetch-User": {"?1"}, "Sec-Fetch-Site": {"none"}, "Sec-Fetch-Mode": {"navigate"}, "Sec-Fetch-Dest": {"document"}}, 403},
+	}
+	// 先验证拒绝的请求，避免已有缓存掩盖意外的上游查询。
+	for _, tc := range cases {
+		for _, req := range []*http.Request{
 			httptest.NewRequest("POST", "/api/open", strings.NewReader(input)),
-			httptest.NewRequest("GET", "/api/open?door=0", nil),
+			httptest.NewRequest("GET", "/api/doors", nil),
 		} {
-			r.Header = tc.header.Clone()
+			req.Header = tc.header.Clone()
 			if tc.cookie {
-				r.AddCookie(cookie)
+				req.AddCookie(cookie)
 			}
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			if w.Code != tc.want || w.Header().Get("Cache-Control") != "no-store" {
-				t.Errorf("%s %s: got %d, want %d", r.Method, tc.name, w.Code, tc.want)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("%s %s: status=%d want=%d", tc.name, req.URL, rec.Code, tc.want)
 			}
 		}
 	}
+	if w := call(NewHandler(Session{}, f), "GET", getOpenPath, ""); w.Code != 401 {
+		t.Errorf("GET without server session: got %d", w.Code)
+	}
 	if f.lists != 0 || f.opens != 0 {
-		t.Errorf("ambiguous requests reached upstream: lists=%d opens=%d", f.lists, f.opens)
+		t.Fatalf("rejected requests reached upstream: lists=%d opens=%d", f.lists, f.opens)
 	}
 	r := httptest.NewRequest("GET", "/api/doors", nil)
 	r.AddCookie(&http.Cookie{Name: "proxy", Value: "example"})
@@ -65,6 +77,32 @@ func TestDoorBrowserChecks(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != 200 || f.lists != 1 || f.opens != 0 {
 		t.Error("unrelated proxy cookie blocked direct access")
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest("GET", getOpenPath, nil)
+		req.Header = tc.header.Clone()
+		if tc.cookie {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		before := f.opens
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 || f.opens != before+1 || f.lists != 1 || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s GET: status=%d opens=%d lists=%d", tc.name, rec.Code, f.opens-before, f.lists)
+		}
+	}
+	for _, dest := range [][]string{{"image"}, {"empty", "image"}} {
+		req := httptest.NewRequest("GET", getOpenPath, nil)
+		req.AddCookie(cookie)
+		req.Header.Set("X-Qinlin-Web", "1")
+		req.Header.Set("X-Qinlin-View", view)
+		req.Header["Sec-Fetch-Dest"] = dest
+		rec := httptest.NewRecorder()
+		before := f.opens
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 || f.opens != before+1 {
+			t.Errorf("web GET destination %v: status=%d opens=%d", dest, rec.Code, f.opens-before)
+		}
 	}
 }
 
