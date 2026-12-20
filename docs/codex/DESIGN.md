@@ -280,7 +280,7 @@ POST 的两个 ID 使用字符串以保留整数精度。开门请求体上限�
 
 在 Linux 上运行 `go test -C image -count=1 -v -run '^(TestSessionAccessOnDemand|TestSessionBindMounts|TestReadOnlySession|TestSessionTempDir|TestSessionWriteFailure|TestRestoreSessionFile)$' ./tests/integration`。`TestSessionAccessOnDemand` 用 [inotify](https://man7.org/linux/man-pages/man7/inotify.7.html) 检查启动、状态查询和申请短信阶段没有写方式打开文件。其余用例覆盖只读父目录、单文件挂载、保存失败和日志脱敏、恢复写权限后重试、临时目录不可用、首次保存清理及旧内容恢复。环境禁止创建命名空间或绑定挂载时，挂载测试会跳过。
 
-已安装 `google-chrome` 时，可在仓库根目录运行 `go test -C image -tags browser -count=1 -run '^(TestDoorLabels|TestSessionSaveErrorPage|TestSessionPageResponses|TestSMSButton|TestBrowserSession)$' ./tests/integration`。`TestSessionSaveErrorPage` 验证登录和退出保存失败时的提示及界面状态。`TestSessionPageResponses` 检查异常响应、无效门禁列表和刷新恢复。`TestDoorLabels` 检查重名门禁、原始编号、防重复提交、页面恢复和退出后清空原选择。`TestSMSButton` 检查申请结束后立即重发和网关限流提示。`TestBrowserSession` 使用浏览器原生请求，验证直接登录、门禁加载、重定向不重发和退出，检查页面未自动申请短信或发送专用请求头。所有上游请求均由测试模拟。
+已安装 `google-chrome` 时，可在仓库根目录运行 `go test -C image -tags browser -count=1 -run '^(TestDoorLabels|TestSessionSaveErrorPage|TestSessionPageResponses|TestSMSButton|TestBrowserSession)$' ./tests/integration`。`TestSessionSaveErrorPage` 验证登录和退出保存失败时的提示及界面状态。测试模拟代理延迟 20 毫秒返回 HTTP 500，和 `TestBrowserSession` 共用 `ready()`，等页面的 `busy` 恢复为 false 后再检查控件和提示。`TestSessionPageResponses` 检查异常响应、无效门禁列表和刷新恢复。`TestDoorLabels` 检查重名门禁、原始编号、防重复提交、页面恢复和退出后清空原选择。`TestSMSButton` 检查申请结束后立即重发和网关限流提示。`TestBrowserSession` 使用浏览器原生请求，验证直接登录、门禁加载、重定向不重发和退出，检查页面未自动申请短信或发送专用请求头。所有上游请求均由测试模拟。
 
 ### 门禁列表实测与离线回放
 

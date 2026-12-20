@@ -115,9 +115,16 @@ func TestDoorLabels(t *testing.T) {
 	}
 }
 
+// 等待页面完成异步请求和控件更新，再检查表单或面板。
+const browserReadyJS = `
+	async function ready() {
+	  while (busy) await new Promise(resolve => setTimeout(resolve, 10));
+	}
+`
+
 // TestSessionSaveErrorPage 验证保存失败时提示原因，保留当前登录表单或门禁面板。
 func TestSessionSaveErrorPage(t *testing.T) {
-	const fixture = `
+	const fixture = browserReadyJS + `
 	let active = false;
 	const response = data => ({ok:!data.error, json:async () => data});
 	let proxyBody;
@@ -126,23 +133,28 @@ func TestSessionSaveErrorPage(t *testing.T) {
 	  if (path === "api/status") return response({active, authorized:active});
 	  if (path === "api/doors") return response({doors:[{communityId:"1",doorControlId:"2"}]});
 	  if (path === "api/login" || path === "api/logout") {
-	    if (proxyBody !== undefined) return new Response(proxyBody, {status:500});
+	    if (proxyBody !== undefined) {
+	      // 模拟代理延迟返回，确保断言不能依赖下一轮事件循环。
+	      await new Promise(resolve => setTimeout(resolve, 20));
+	      return new Response(proxyBody, {status:500});
+	    }
 	    return response({error:"save_failed"});
 	  }
 	  throw new Error("Unexpected request");
 	};
 	window.addEventListener("pageshow", () => setTimeout(async () => {
+	  await ready();
 	  if ($("login").hidden) return;
 	  $("phone").value = "13000000000";
 	  $("code").value = "012345";
 	  $("login").requestSubmit();
-	  await new Promise(resolve => setTimeout(resolve, 0));
+	  await ready();
 	  if ($("login").hidden || $("code").value || $("phone").value !== "13000000000" ||
 	      !$("message").textContent.includes("session.json") || !$("message").textContent.includes("重新获取验证码")) return;
 	  for (proxyBody of ["<html>Server Error</html>", "", "{}", JSON.stringify({error:"Internal Server Error"})]) {
 	    $("code").value = "012345";
 	    $("login").requestSubmit();
-	    await new Promise(resolve => setTimeout(resolve, 0));
+	    await ready();
 	    if ($("code").value || !$("message").textContent.includes("HTTP 500") ||
 	        !$("message").textContent.includes("写入权限")) return;
 	  }
@@ -151,7 +163,7 @@ func TestSessionSaveErrorPage(t *testing.T) {
 	  await run(status);
 	  if ($("panel").hidden || $("logout").hidden || $("open").disabled) return;
 	  $("logout").click();
-	  await new Promise(resolve => setTimeout(resolve, 0));
+	  await ready();
 	  if (!$("panel").hidden && !$("logout").disabled && !$("open").disabled &&
 	      $("message").textContent.includes("session.json") && $("message").textContent.includes("仍处于登录状态")) {
 	    document.body.textContent = "save failure checks passed";
@@ -246,11 +258,7 @@ func TestSMSButton(t *testing.T) {
 
 // TestBrowserSession 使用浏览器原生请求和模拟上游完成直接登录、查询门禁、模拟开门和退出。
 func TestBrowserSession(t *testing.T) {
-	const fixture = `
-	// 等待页面的异步操作结束，使用浏览器原生的 fetch 发送普通 API 请求。
-	async function ready() {
-	  while (busy) await new Promise(resolve => setTimeout(resolve, 10));
-	}
+	const fixture = browserReadyJS + `
 	// 首次状态查询后直接提交已有验证码，登录流程不应申请短信或弹出确认框。
 	window.addEventListener("pageshow", () => setTimeout(async () => {
 	  await ready();
