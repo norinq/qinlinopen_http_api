@@ -120,7 +120,7 @@ spec:
 - `GET /api/doors`、`POST /api/open` 供网页和外部客户端共同使用。列表默认选中第一扇门，不显示占位项。列表为空时禁用开门按钮。网页显示名称和编号时去除首尾空白并将连续空白合并为一个空格。重名或名称与其他门禁带编号的标签相同时，附上实际的小区和门禁编号。带编号的标签仍有重名时，全列表加上序号。点击开门后直接提交一次请求，不弹出确认框。请求期间禁用开门按钮，结果在页面内显示。退出登录仍需确认。刷新和提交均使用原始的两个 ID，刷新时优先保留原选择，原门禁消失且仍有可用门禁时选中第一项并提示。只有点击开门才会发出指令。网页只在 opened 为布尔真时提示请求成功，结果不明时先核实门状态。刷新列表仍使用服务端的五分钟缓存。
 - `POST /api/logout` 提交空对象，清除本服务共享的 sessionId 和过期时间，仅保留设备标识。所有浏览器和 API 随即失去当前会话，不撤销亲邻上游会话。登录或退出使用同目录 0600 临时文件原子替换，保存失败时保留原内存状态。更换会话后重建门禁处理器和列表缓存。
 
-两份 Compose 配置均使用 `ghcr.io/norinq/qinlinopen_http_api:latest`。首次部署前需在默认分支手动运行 BuildImage 或等待定时发布成功。普通分支推送只触发检查，推送版本标签不会更新 `latest`。
+两份 Compose 配置均使用 `ghcr.io/norinq/qinlinopen_http_api:latest`。推送 `v*` 标签后，等 BuildImage 发布成功即可拉取新镜像。默认分支上的手动和定时发布也会更新 `latest`。普通分支推送只触发检查。
 
 镜像和两份 Compose 配置均默认以 `1000:1000` 运行。Compose 可通过 `QINLIN_UID` 和 `QINLIN_GID` 分别覆盖用户和组。升级时，若已有挂载文件仍归 `65532:65532` 所有，请显式设置这两个变量以沿用原身份。
 
@@ -168,7 +168,7 @@ docker compose -f docker/docker-compose-testing.yml down
 - `.github/workflows/check_go.yaml` 在推送分支、创建或更新 PR 以及发布前执行。检查 Go 代码格式、静态分析、竞态、Dockerfile、两份 Compose 配置和多架构构建。使用临时过期会话启动 AMD64 容器，验证静态资源、网页只读状态、旧列表入口的 404 和新列表接口的会话失效响应。无需配置真实会话。
 - `.github/workflows/review_pr.yaml` 在 PR 中用 actionlint 检查工作流，并检查合并结果中的空白错误。
 - `.github/workflows/build.yaml` 每天 UTC 00:00（北京时间 08:00）从默认分支运行，也可手动运行或推送 `v*` 标签触发。只有默认分支和 `v*` 标签可在检查通过后发布。发布复用 `norinq/workflow-docker` 的 `build_image.yaml`，固定工作流版本并检出经过检查的提交 SHA。普通分支推送和 PR 不发布。
-- 镜像发布到 `ghcr.io/norinq/qinlinopen_http_api`，支持 `linux/amd64`、`linux/arm64`、`linux/arm/v7`。每次发布生成 `sha-<完整提交哈希>`，默认分支更新 `latest`，版本标签保留原名，例如 `v1.0.0`。发布任务使用 GitHub 自动提供的 `GITHUB_TOKEN`，仓库需启用 Actions 并允许写入目标 GHCR 包。流程仅发布镜像，不连接部署主机。
+- 镜像发布到 `ghcr.io/norinq/qinlinopen_http_api`，支持 `linux/amd64`、`linux/arm64`、`linux/arm/v7`。每次发布都为同一镜像推送 `sha-<完整提交哈希>` 和 `latest`。从 `v*` 标签发布时还会推送同名镜像标签，例如 `v1.0.0`。`latest` 随最后一次发布更新，包括重新发布旧版本或发布预览版。发布任务使用 GitHub 自动提供的 `GITHUB_TOKEN`，仓库需启用 Actions 并允许写入目标 GHCR 包。流程仅发布镜像，不连接部署主机。
 
 ## 接口约定
 

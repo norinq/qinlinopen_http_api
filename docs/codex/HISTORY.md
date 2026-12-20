@@ -142,3 +142,4 @@
 - 评审并修复动态首页忽略 If-None-Match 通配符和 If-Match 的问题。启动日志为 IPv6 链路本地地址保留网卡名。更新 DESIGN.md 的条件请求说明和 Nginx 清除外部前缀头示例。
 - 精简浏览器测试脚本注入及重复登录回放，合并启动日志扫描，复用前缀测试请求并分开验证静态页的两种缓存验证器。五轮乱序竞态、含 Chromium 的竞态测试、go vet、格式、Nginx 本地转发及 Helm 渲染检查通过。仅使用模拟会话，未调用真实门禁。
 - 本地提交代理前缀支持、启动日志、评审修复和配套测试文档，排除 AGENTS.md 和 docs/common。未推送或发布。
+- 核对 Git 历史和 v0.0.3 首次发布日志（BuildImage #6），确认从 c9a5f43 起版本发布一直跳过 latest。移除 build.yaml 中 latest 的分支判断，同一次发布推送版本号、提交 SHA 和 latest，更新 DESIGN.md。复审确认触发条件和发布前检查保持不变，actionlint 与标签生成对照验证通过。
