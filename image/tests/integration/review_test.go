@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"io"
 	"log"
 	"net/http"
@@ -155,18 +154,27 @@ func TestLogRedaction(t *testing.T) {
 	h := offline(func(r *http.Request) (*http.Response, error) { return response(`null`) })
 	call(h, "GET", "/api/doors?token=private-query", "")
 	call(h, "GET", "/api/open?communityId=private-community&doorControlId=private-door", "")
+	call(h, "POST", "/api/open", `{"doorControlId":"private-door"}`)
 	call(h, "GET", "/private-path", "")
-	web := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, nil)
-	cookie := &http.Cookie{Name: smsCookie, Value: "private-cookie"}
-	webRequest(web, context.Background(), "login?private-query", loginBody, cookie, "private-view")
-	webRequest(web, context.Background(), "logout", "{}", cookie, "private-view")
-	for _, s := range []string{"private", "13000000000", "012345", "sessionId", "sign="} {
+	web := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{}, transportFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusUnauthorized, Body: http.NoBody}, nil
+	}))
+	call(web, "POST", "/api/login?private-query", strings.Replace(loginBody, "012345", "012345x", 1))
+	call(web, "POST", "/api/login?private-query", loginBody)
+	call(web, "POST", "/api/logout", "{}")
+	// 登录和退出均可审计，设备只记录是否改变。
+	auth := loginTransport{&fake{t: t, deviceID: "private-device"}}
+	web = NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{DeviceID: auth.deviceID}, auth)
+	call(web, "POST", "/api/login", loginBody)
+	call(web, "POST", "/api/logout", "{}")
+	for _, s := range []string{"private", "13000000000", "012345", "sessionId", "app:test+", auth.deviceID, "sign="} {
 		if strings.Contains(buf.String(), s) {
-			t.Fatal("sensitive log field", s)
+			t.Fatal("sensitive log field")
 		}
 	}
 	for _, s := range []string{"GET", "path=/api/doors", "path=/api/open status=502", "duration=", "cache=miss", "error=upstream_error",
-		"path=/api/login status=400", "error=invalid_code", "path=/api/logout status=401", "error=unauthorized"} {
+		"error=invalid_door", "path=/api/login status=200", "device_changed=true", "path=/api/logout status=200",
+		"path=/api/login status=400", "error=invalid_code", "path=/api/login status=502", "error=login_failed", "path=/api/logout status=401", "error=unauthorized"} {
 		if !strings.Contains(buf.String(), s) {
 			t.Fatal("missing log field", s)
 		}

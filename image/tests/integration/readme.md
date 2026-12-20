@@ -10,3 +10,5 @@
 - `review_test.go` 检查业务字段冲突、会话失效、损坏列表恢复、空列表缓存和日志脱敏。
 - `timing_test.go` 使用 Go 1.25 起提供的模拟时钟，验证缓存过期、等待取消、超时、多小区并发和刷新期间会话失效。旧版本 Go 自动跳过该文件。
 - `shutdown_test.go` 仅在 Linux 运行。测试构建临时服务，使用模拟会话和本机随机端口，检查所有网卡监听、指定端口冲突及 SIGTERM 退出状态。
+
+浏览器回归测试需要 PATH 中有 `google-chrome`。在项目根目录执行 `go test -C image -tags browser -run "^TestSessionPageResponses$" -count=1 ./tests/integration`，可检查异常 API 响应、共享会话切换和退出失败的页面提示。测试使用本地模拟接口。

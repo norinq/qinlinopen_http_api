@@ -32,11 +32,11 @@ func TestSessionAccessOnDemand(t *testing.T) {
 	}
 	ctx := context.Background()
 	h := NewWeb(path, s, loginTransport{&fake{t: t}})
-	if w := webRequest(h, ctx, "status", "", nil, ""); w.Code != 200 {
+	if w := webRequest(h, ctx, "status", ""); w.Code != 200 {
 		t.Fatal(w.Body)
 	}
-	sms := webRequest(h, ctx, "sms", smsBody, nil, "")
-	if sms.Code != 200 || len(sms.Result().Cookies()) != 1 {
+	sms := webRequest(h, ctx, "sms", smsBody)
+	if sms.Code != 200 || len(sms.Result().Cookies()) != 0 {
 		t.Fatal(sms.Body)
 	}
 	var event [syscall.SizeofInotifyEvent]byte
@@ -44,7 +44,7 @@ func TestSessionAccessOnDemand(t *testing.T) {
 		t.Fatalf("unexpected write access before saving: n=%d err=%v", n, err)
 	}
 	// 用实际保存验证监听有效，避免没有捕获任何事件时误判为通过。
-	if w := webRequest(h, ctx, "login", loginBody, sms.Result().Cookies()[0], ""); w.Code != 200 {
+	if w := webRequest(h, ctx, "login", loginBody); w.Code != 200 {
 		t.Fatal(w.Body)
 	}
 	if n, err := syscall.Read(fd, event[:]); err != nil || n != len(event) {

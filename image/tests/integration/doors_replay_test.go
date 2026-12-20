@@ -108,14 +108,20 @@ func TestRecordedDoors(t *testing.T) {
 	}
 }
 
-// TestRecordedOpen 两种本地调用方式各自回放一次同一份脱敏开门响应。
+// TestRecordedOpen 直接 GET 时按需加载列表，POST 按实测顺序先查门再从缓存选择门禁。
 func TestRecordedOpen(t *testing.T) {
 	for _, tc := range []struct{ method, path, body string }{
 		{"GET", "/api/open?communityId=42&doorControlId=8", ""},
 		{"POST", "/api/open", `{"communityId":"42","doorControlId":"8"}`},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
-			w := call(replayDoors(t, true), tc.method, tc.path, tc.body)
+			h := replayDoors(t, true)
+			if tc.method == "POST" {
+				if w := call(h, "GET", "/api/doors", ""); w.Code != 200 {
+					t.Fatalf("list before open: %d %s", w.Code, w.Body)
+				}
+			}
+			w := call(h, tc.method, tc.path, tc.body)
 			if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"opened":true}` {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 			}

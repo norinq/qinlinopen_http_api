@@ -15,6 +15,7 @@ const input = `{"communityId":"42","doorControlId":"9007199254740993"}`
 
 type fake struct {
 	t                *testing.T
+	deviceID         string
 	response         string
 	lists, opens     int
 	started, release chan struct{}
@@ -23,7 +24,11 @@ type fake struct {
 // RoundTrip 模拟小区、门禁和开门接口，核对开门请求及签名，并记录列表和开门调用次数。
 func (f *fake) RoundTrip(r *http.Request) (*http.Response, error) {
 	q := r.URL.Query()
-	if r.Method != "POST" || q.Get("sessionId") != "app:test+" || r.Header["openid"][0] != "device" || r.Header.Get("Authorization") != "" {
+	deviceID := f.deviceID
+	if deviceID == "" {
+		deviceID = "device"
+	}
+	if r.Method != "POST" || q.Get("sessionId") != "app:test+" || len(r.Header["openid"]) != 1 || r.Header["openid"][0] != deviceID || r.Header.Get("Authorization") != "" {
 		f.t.Error("unexpected upstream request")
 	}
 	body := ""

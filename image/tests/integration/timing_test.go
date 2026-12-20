@@ -6,94 +6,12 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
-
-// TestSMSResend 验证重发失败仍受限流且保留原验证凭据、有效期和尝试次数，重发成功才替换凭据。
-func TestSMSResend(t *testing.T) {
-	for _, scenario := range []string{"throttled", "rejected", "expired", "attempt limit", "replaced"} {
-		// 每个重发场景使用独立的会话路径，避免上一次登录影响后续判断。
-		t.Run(scenario, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "session.json")
-			// 在模拟时钟下跨过一分钟冷却期或五分钟有效期，无需实际等待。
-			synctest.Test(t, func(t *testing.T) {
-				ctx := context.Background()
-				sends, logins := 0, 0
-				h := NewWeb(path, Session{DeviceID: "test"},
-					// 区分短信和登录请求，按场景模拟受理、拒绝或限流并分别计数。
-					transportFunc(func(r *http.Request) (*http.Response, error) {
-						if strings.HasSuffix(r.URL.Path, "/login") {
-							logins++
-							if scenario == "attempt limit" {
-								return &http.Response{StatusCode: 403, Body: http.NoBody}, nil
-							}
-							return response(`{"sessionId":"new"}`)
-						}
-						sends++
-						if sends == 1 || scenario == "replaced" {
-							return response("null")
-						}
-						if scenario == "rejected" {
-							return &http.Response{StatusCode: 403, Body: http.NoBody}, nil
-						}
-						return &http.Response{StatusCode: 429, Body: http.NoBody}, nil
-					}))
-				first := webRequest(h, ctx, "sms", smsBody, nil, "")
-				if first.Code != 200 || len(first.Result().Cookies()) != 1 {
-					t.Fatal("first SMS failed")
-				}
-				cookie := first.Result().Cookies()[0]
-				// 每次使用当前 Cookie 验证，便于比较重发前后两份凭据的有效性。
-				login := func() int { return webRequest(h, ctx, "login", loginBody, cookie, "").Code }
-				if scenario == "attempt limit" && login() != 502 {
-					t.Fatal("first login should be rejected by gateway")
-				}
-				time.Sleep(61 * time.Second)
-				resend := webRequest(h, ctx, "sms", smsBody, nil, "")
-				if scenario == "replaced" {
-					if resend.Code != 200 || login() != 400 {
-						t.Fatal("successful resend did not replace challenge")
-					}
-					cookie = resend.Result().Cookies()[0]
-					if login() != 200 {
-						t.Fatal("new challenge failed")
-					}
-					return
-				}
-				want := 429
-				if scenario == "rejected" {
-					want = 502
-				}
-				if resend.Code != want || len(resend.Result().Cookies()) != 0 {
-					t.Fatal("unexpected resend response")
-				}
-				if retry := webRequest(h, ctx, "sms", smsBody, nil, ""); retry.Code != 429 || sends != 2 {
-					t.Fatal("failed resend did not enforce cooldown")
-				}
-				switch scenario {
-				case "expired":
-					time.Sleep(240 * time.Second)
-					if login() != 400 || logins != 0 {
-						t.Fatal("resend extended verification time")
-					}
-				case "attempt limit":
-					if login() != 502 || login() != 502 || login() != 400 || logins != 3 {
-						t.Fatal("resend changed attempt limit")
-					}
-				default:
-					if login() != 200 || logins != 1 {
-						t.Fatal("failed resend invalidated the previous challenge")
-					}
-				}
-			})
-		})
-	}
-}
 
 // TestRefreshAndCancellation 验证并发查询共享一次刷新，已取消请求立即返回，并在缓存到期后重新查询。
 func TestRefreshAndCancellation(t *testing.T) {

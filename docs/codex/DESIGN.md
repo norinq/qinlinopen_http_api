@@ -1,6 +1,6 @@
 # 亲邻 HTTP 服务设计
 
-应用和集成测试共用 `image/go.mod`，运行入口为 `image/src/main.go`。Go 服务支持网页短信登录、复用亲邻会话、查询授权门禁、单次网络开门和退出本地登录。旧客户端的完整交互流程、会话创建、短信登录协议及回归用例见[交互客户端功能归档](CLIENT.md)。
+应用和集成测试共用 `image/go.mod`，运行入口为 `image/src/main.go`。Go 服务支持手机号和验证码直接登录、复用亲邻会话、查询授权门禁、单次网络开门和退出本地登录。旧客户端的完整交互流程、会话创建、短信登录协议及回归用例见[交互客户端功能归档](CLIENT.md)。
 
 ## 启动与部署
 
@@ -10,7 +10,7 @@
 go run -C image/src . -config ../../config
 ```
 
-`-config` 指定会话目录，默认使用当前工作目录。相对路径以程序工作目录为准，`-C image/src` 后的 `../../config` 指向项目根目录下的 `config/`。启动时自动创建缺失的目录，登录和退出均在这里保存会话。首次网页登录使用原客户端内置的短信参数。也可以在项目根目录编译后运行。
+`-config` 指定会话目录，默认使用当前工作目录。相对路径以程序工作目录为准，`-C image/src` 后的 `../../config` 指向项目根目录下的 `config/`。启动时自动创建缺失的目录，登录和退出均在这里保存会话。短信和登录接口使用原客户端内置的协议参数。也可以在项目根目录编译后运行。
 
 ```sh
 CGO_ENABLED=0 go build -C image/src -trimpath -ldflags="-s -w" -o ../../qinlinopen_http_api .
@@ -29,7 +29,7 @@ Go 服务不验证本地 API Token，已移除 `-print-api-token`、`QINLIN_API_
 
 以下示例放在独立 HTTPS 站点的 Nginx server 中。将 `REPLACE_WITH_RANDOM_TOKEN` 换成高熵随机值，也可使用多级路径。访问入口以 `/` 结尾，例如 `/home/entry/`。代理把入口前缀去掉再转发，后端始终从 `/` 提供服务。网页使用相对地址，脚本和接口自动解析为 `/home/entry/assets/login.js` 和 `/home/entry/api/doors` 等路径。未传递入口前缀时，代理应将缺少末尾斜杠的入口重定向到带斜杠的地址。
 
-登录和短信 Cookie 省略 Path，由浏览器按照 [RFC 6265 第 5.1.4 节](https://www.rfc-editor.org/rfc/rfc6265#section-5.1.4) 取外部请求所在目录，如 `/home/entry/api`。同一入口的状态查询、登录和退出使用相同的 Cookie 作用路径。无需 `proxy_cookie_path` 或转发前缀请求头。Cookie 名称已更新，避免旧版较长路径的同名值优先匹配。升级后刷新网页即可复用服务端已有会话。
+网页仅负责展示和调用 API。服务端不再签发或读取网页和短信 Cookie，也不要求 `X-Qinlin-Web` 或 `X-Qinlin-View`。代理无需改写 Cookie 路径。所有入口共享同一个服务端会话，旧标签页的操作也会作用于当前账号。切换账号后请刷新其他页面。
 
 以下 `proxy_pass` 使用 Compose 默认端口 80。代理本机直接运行的 Go 服务时请将后端地址改为 `http://127.0.0.1:8080/`。
 
@@ -49,11 +49,11 @@ location / { return 404; }
 
 ### 可选的 X-Forwarded-Prefix
 
-当网关把 `/gate` 和 `/gate/` 都转发为 `/` 时，可用 `X-Forwarded-Prefix: /gate` 告知服务外部目录。只有首页使用这个头。服务在 `<head>` 后插入 [同源 base 元素](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/base)，例如 `<base href="/gate/">`。浏览器据此解析 CSS、JS 和 fetch，地址栏无需重定向。仅动态首页使用 `base-uri 'self'`，保留其余 CSP 和 `no-referrer`。不改变路径匹配、身份验证或 Cookie 规则。无此头时保留原始静态首页。
+当网关把 `/gate` 和 `/gate/` 都转发为 `/` 时，可用 `X-Forwarded-Prefix: /gate` 告知服务外部目录。只有首页使用这个头。服务在 `<head>` 后插入 [同源 base 元素](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/base)，例如 `<base href="/gate/">`。浏览器据此解析 CSS、JS 和 fetch，地址栏无需重定向。仅动态首页使用 `base-uri 'self'`，保留其余 CSP 和 `no-referrer`。不改变 API 路由。无此头时保留原始静态首页。
 
 只接受单个以斜杠开头的值，允许根路径、单级或多级目录以及一个末尾斜杠。目录段仅允许英文字母、数字、下划线、短横线和波浪号。空值、重复请求头、空段、点、百分号转义、查询串等均使首页返回 400。该限制只适用于使用此头的入口。
 
-无需 Helm 时可使用 [HTTPRoute 示例](httproute.yaml)。示例只绑定 HTTPS 监听器，显式设置 `X-Forwarded-Proto: https`，使后端设置 Secure Cookie。示例未限制主机名，需在网关保护整个入口，避免直接暴露门禁 API。
+无需 Helm 时可使用 [HTTPRoute 示例](httproute.yaml)。示例只绑定 HTTPS 监听器，显式设置 `X-Forwarded-Proto: https`。Go 服务不依赖该请求头。示例未限制主机名，需在网关保护整个入口，避免直接暴露门禁 API。
 
 以下 Helm 模板沿用两个 HTTPS 监听器和同命名空间 Service，假定 Service 端口为 80。将 `httpRoute.prefix` 设为带前导斜杠、不带末尾斜杠的路径字符串，如 `/home/REPLACE_WITH_RANDOM_TOKEN`。已有路由只需合并匹配条件和过滤器，保留已有的访问控制。使用 [RequestHeaderModifier.set](https://gateway-api.sigs.k8s.io/guides/user-guides/http-header-modifier/) 覆盖客户端值，结合 [URLRewrite](https://gateway-api.sigs.k8s.io/guides/user-guides/http-redirect-rewrite/) 去掉相同前缀。
 
@@ -97,7 +97,7 @@ spec:
 
 仅允许可信代理连接后端。不使用此功能的代理应删除客户端传来的同名头，以上 Nginx 示例用 [proxy_set_header 的空值](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header) 实现。前缀会出现在 HTTPRoute、请求头和动态首页正文中，限制资源读取权限，避免记录敏感信息。动态首页设置 `Cache-Control: no-store`，不返回 ETag 或 Last-Modified，首页按前缀声明 Vary。动态首页使用零修改时间调用 `http.ServeContent`，静态页的验证器不会触发 304。按 [RFC 9110 第 13.1 节](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1)，动态首页的 GET 和 HEAD 请求带 `If-None-Match: *` 时返回 304，带不匹配的 `If-Match` 时返回 412。关闭外层代理对首页的强制缓存，上线时清除旧缓存。旧网页中的根绝对路径不受 base 影响，需同时更新镜像及挂载的网页文件。
 
-运行 `go test -C image -count=1 -run '^(TestForwardedPrefix|TestProxyCookiePaths)$' ./tests/integration` 检查前缀、条件请求和 Cookie。安装 google-chrome 后运行 `go test -C image -tags browser -count=1 -run '^TestBrowserSession$' ./tests/integration`，用模拟会话检查根路径、带末尾斜杠的子目录和使用前缀头且无末尾斜杠的入口。部署后分别检查两个监听器的 Accepted 和 ResolvedRefs，确认带或不带末尾斜杠都返回正确的 base，伪造同名头不会改变它，CSS、JS 和状态请求均带前缀。不要用开门接口探测。
+运行 `go test -C image -count=1 -run '^(TestForwardedPrefix|TestDirectLogin)$' ./tests/integration` 检查前缀、条件请求和直接登录。安装 google-chrome 后运行 `go test -C image -tags browser -count=1 -run '^TestBrowserSession$' ./tests/integration`，用模拟会话检查根路径、带末尾斜杠的子目录和使用前缀头且无末尾斜杠的入口。部署后分别检查两个监听器的 Accepted 和 ResolvedRefs，确认带或不带末尾斜杠都返回正确的 base，伪造同名头不会改变它，CSS、JS 和状态请求均带前缀。不要用开门接口探测。
 
 ## 网页与登录
 
@@ -107,17 +107,19 @@ spec:
 | --- | --- | --- |
 | `/` | `index.html` | 无前缀头时 `no-cache`，有前缀头时 `no-store` |
 | `/assets/login.css?v=1` | `login.css` | 7 天 |
-| `/assets/login.js?v=15` | `login.js` | 7 天 |
+| `/assets/login.js?v=18` | `login.js` | 7 天 |
 
 静态响应不含账号信息。服务只提供上述三个指定文件，使用 `Last-Modified` 和弱 `ETag` 支持条件请求，文件未修改时返回 304。弱 `ETag` 根据文件修改时间的纳秒值和字节数生成，浏览器回传时可区分同一秒内元数据不同的版本。替换等长文件时应更新修改时间。修改样式或脚本时同步更新 HTML 中对应的版本参数。反向代理缓存键应包含版本参数。静态资源压缩交给反向代理，Go 服务直接返回原始文件。
 
-业务接口统一位于 `/api/`，响应使用 `Cache-Control: no-store`。Nginx 应保留完整的 `/api/` 前缀，关闭这些接口的代理缓存和自动重试，并覆盖设置 `X-Forwarded-Proto $scheme`。使用 HTTPS 和独立可信域名。单实例只管理一个亲邻账号，无会话时可申请短信并绑定账号，务必通过代理限制可信访问范围并限流，不要直接暴露给公众。
+业务接口统一位于 `/api/`，响应使用 `Cache-Control: no-store`。Nginx 应保留完整的 `/api/` 前缀，关闭这些接口的代理缓存和自动重试。使用 HTTPS 和独立可信域名。单实例只管理一个亲邻账号，无会话时可申请短信并绑定账号，请通过反向代理或网络策略限定访问范围。具备访问权限的客户端可以申请短信、切换登录状态或使用当前账号操作门禁。
 
-升级时将原来的 `/doors`、`/open` 和 `/web/*`（含过渡版本的 `/api/web/*`）分别改为 `/api/doors`、`/api/open` 和 `/api/*`。旧接口返回 404，不重定向。请刷新已打开的网页，必要时清理代理中的旧首页缓存。网页查询状态时会自动获取当前会话的 Cookie，服务端可继续复用原 `session.json`。
+升级时将原来的 `/doors`、`/open` 和 `/web/*`（含过渡版本的 `/api/web/*`）分别改为 `/api/doors`、`/api/open` 和 `/api/*`。旧接口返回 404，不重定向。请刷新已打开的网页，必要时清理代理中的旧首页缓存。服务端可继续复用原 `session.json`，读取时忽略未使用的字段，登录或退出成功后只保存 `deviceId`、`sessionId` 和 `expireTime_ms`。
 
-程序读取配置目录的 `session.json`。兼容原有的单行 JSON，登录和退出时保存为两空格缩进的多行 JSON，文件末尾保留一个换行。拒绝超过 1 MiB 的文件、重复字段、空白设备标识、`deviceId`、`sessionId` 或 `webId` 首尾空白及符号链接。顶层字段按 Go JSON 结构体解码使用的 Unicode 大小写折叠规则查重，避免同一字段被覆盖。保存时重新校验目标文件，格式化后的内容含末尾换行不得超过 1 MiB。缺少 sessionId、已过期或已知失效时显示手机号登录。有效性首先依据本地状态，门禁列表或操作返回明确失效时切换到登录页。无主动探测、续期或外部文件热加载。
+程序读取配置目录的 `session.json`。兼容原有的单行 JSON，登录和退出时保存为两空格缩进的多行 JSON，文件末尾保留一个换行。拒绝超过 1 MiB 的文件、重复字段、空白设备标识、`deviceId` 或 `sessionId` 首尾空白及符号链接。顶层字段按 Go JSON 结构体解码使用的 Unicode 大小写折叠规则查重，避免同一字段被覆盖。保存时重新校验目标文件，格式化后的内容含末尾换行不得超过 1 MiB。缺少 sessionId、已过期或已知失效时显示手机号登录。有效性首先依据本地状态，门禁列表或操作返回明确失效时切换到登录页。无主动探测、续期或外部文件热加载。
 
-启动时以只读方式打开已有的 `session.json` 一次。文件不存在时仅在内存生成设备标识，首次保存时以 0600 权限独占创建文件。打开、读取或解析已有文件失败时向标准输出记录原因并停止启动，保留原文件。服务不检查读写权限位，不试写，也不缓存文件是否可写。状态查询、申请短信、查询门禁和开门均不读写会话文件。
+启动时以只读方式打开已有的 `session.json` 一次。文件不存在时仅在内存随机生成 `deviceId`，使用去掉连字符的 [UUID v4](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.4)，首次保存时以 0600 权限独占创建文件。已有文件缺少 `deviceId` 时启动失败。打开、读取或解析已有文件失败时向标准输出记录原因并停止启动，保留原文件。服务不检查读写权限位，不试写，也不缓存文件是否可写。状态查询、申请短信、查询门禁和开门均不读写会话文件。
+
+每次通过本地校验、准备向亲邻提交登录时，`sessionManager.login` 用 [crypto/rand.Read](https://pkg.go.dev/crypto/rand#Read) 生成新的 UUID v4，把 32 位小写十六进制设备号放入该次请求的 `openid` 头。直接登录和验证码被拒后的再次提交均独立生成。申请短信沿用当前设备号。登录成功后，`replace` 先把该次登录使用的 `deviceId` 和亲邻返回的 `sessionId` 一起保存，再切换内存会话。登录被拒或保存失败不会切换内存会话。重启、查询和开门沿用已保存的设备号，升级程序不会改写历史登录记录。
 
 登录和退出时在[系统临时目录](https://pkg.go.dev/os#CreateTemp)以 0600 权限创建暂存文件。Linux 默认使用 `/tmp`，未指定 `TMPDIR` 且无法在 `/tmp` 创建文件时尝试 [`/dev/shm`](https://man7.org/linux/man-pages/man7/shm_overview.7.html)。Linux 进程在写入凭据前移除临时文件名，保留打开的文件描述符，进程退出后不会留下具名会话副本。临时目录不可用时返回 `save_failed`，原文件保持不变。
 
@@ -125,15 +127,23 @@ spec:
 
 保存失败返回 HTTP 500 和 `{"error":"save_failed"}`，保留当前内存会话。日志记录具体原因，网页提示检查服务日志。登录保存失败后需重新获取验证码。退出保存失败后仍可使用原会话。恢复文件或挂载的写入权限后可直接重试，无需因权限变化重启服务。
 
-浏览器从历史记录恢复页面时重新查询登录状态。状态查询遇到网络故障时保留原选择并禁用开门，点击“重新加载”后再次核对。只有前后两次的登录标识相同且非空，才按小区和门禁编号恢复原选择。切换账号后默认选中第一项，恢复过程不发送开门指令。
+浏览器从历史记录恢复页面时重新查询登录状态。网络故障时保留门禁选择并禁用开门，点击“重新加载”后再次查询。刷新时按小区和门禁编号恢复原选择，进入登录页时清除选择。页面恢复不会触发开门。
 
-网页请求携带 `X-Qinlin-Web: 1`。写请求只接受指定的 JSON 字段，字段名区分大小写且不能重复。有效会话的状态查询和登录响应通过 `X-Qinlin-View` 返回本次登录的标识。每个标签页在内存中保存该值，调用 `GET /api/doors`、`POST /api/open` 和 `POST /api/logout` 时通过同名请求头传回。浏览器共享 Cookie 变更后，旧标签页缺少匹配的标识会收到 409 session_changed，需重新加载，不自动重放操作。脚本直接调用门禁接口无此要求。
+网页和脚本请求相同的 API。页面只将布尔值 `true` 视为短信申请、登录和退出成功。进入门禁面板或收到会话切换提示时清空登录表单。页面以相对地址发起请求，提交 JSON 时设置 `Content-Type: application/json`。服务端按精确字段名读取请求体。所有客户端共享登录状态、列表缓存和并发控制，短信、登录和退出相互冲突时返回 409 `busy`。等待亲邻响应时仍可查询登录状态。
 
-- `GET /api/status` 返回 `active`、`authorized` 和 `readOnly`。兼容字段 `authorized` 与 `active` 相同，`readOnly` 固定为 `false`，表示服务不会预先限制登录和退出，无法据此判断文件是否可写。退出前仍先校验授权和当前视图。已有有效会话时直接签发 Cookie 并加载门禁。签名 Cookie 限定在当前入口的 API 目录，有效期 30 天，启用 HttpOnly、SameSite=Strict，HTTPS 下启用 Secure。
-- `POST /api/sms` 提交 phone，服务端每分钟最多申请一次。网页在申请成功后按截止时间计算 60 秒倒计时，仅更新重发按钮，后台暂停后按实际剩余时间显示。已取消的请求在更新限流时间前停止，调用短信网关前再次检查取消状态。网关请求失败仍计入一分钟限流，保留上一次成功申请的手机号、浏览器凭据、到期时间和已用验证次数。仅在网关确认受理后替换凭据并开始新的验证周期。
-- `POST /api/login` 在申请短信的浏览器中提交相同 phone 和 4 至 8 位 code。服务端检查在当前入口 API 目录内发送的临时 HttpOnly Cookie，5 分钟内最多提交 3 次，登录成功后立即清除该 Cookie。等待短信网关响应时仍可查询登录状态。登录响应必须完整解析。优先采用 sessionId 或 sessionID，仅在两者都缺失时才使用 token。以 data 为第 0 层，遍历超过 12 层、嵌套 JSON 损坏、显式会话标识无效或所选优先级存在不同值时，返回 `login_failed`，保留原会话文件。每次网页登录将新的随机 webId 保存到会话文件并用于 Cookie 签名，防止上游会话 ID 复用时旧浏览器权限恢复。沿用[归档协议](CLIENT.md)，短信应用 ID、签名密钥和手机号加密密钥固定为 `image/src/client.go` 中的 Go 常量，不读取环境变量。手机号和验证码不写入会话文件。
-- `GET /api/doors`、`POST /api/open` 供网页和外部客户端共同使用。列表默认选中第一扇门，不显示占位项。列表为空时禁用开门按钮。网页显示名称和编号时去除首尾空白并将连续空白合并为一个空格。重名或名称与其他门禁带编号的标签相同时，附上实际的小区和门禁编号。带编号的标签仍有重名时，全列表加上序号。点击开门后直接提交一次请求，不弹出确认框。请求期间禁用开门按钮，结果在页面内显示。退出登录仍需确认。刷新和提交均使用原始的两个 ID，刷新时优先保留原选择，原门禁消失且仍有可用门禁时选中第一项并提示。只有点击开门才会发出指令。网页只在 opened 为布尔真时提示请求成功，结果不明时先核实门状态。刷新列表仍使用服务端的五分钟缓存。
-- `POST /api/logout` 提交空对象，清除本服务共享的 sessionId 和过期时间，仅保留设备标识。所有浏览器和 API 随即失去当前会话，不撤销亲邻上游会话。更换会话后重建门禁处理器和列表缓存。
+网页调用 API 时使用 [`redirect: "error"`](https://developer.mozilla.org/en-US/docs/Web/API/Response/redirected#disallowing_redirects)。代理返回 [307](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/307) 等重定向时，浏览器停止请求，不向目标地址重发正文。开门遇到重定向时提示先核实现场状态。各入口应直接转发 API 请求。
+
+- `GET /api/status` 返回 `active`、`authorized` 和 `readOnly`。兼容字段 `authorized` 等于 `active`，`readOnly` 固定为 `false`，不表示会话文件一定可写。查询只读内存，亲邻会话是否已被上游撤销要等业务请求确认。
+- `POST /api/sms` 提交 `phone`，仅在需要新验证码时调用。每个有效申请只发送一次，亲邻网关决定发送频率。页面在请求结束后立即恢复“获取验证码”按钮，不设倒计时。取消的请求在发送前停止。响应 `true` 表示网关受理，不能确认短信是否已送达。
+- `POST /api/login` 直接提交 `phone` 和 `code`。手机号为以 1 开头的 11 位数字，验证码为 4 至 8 位数字，均使用字符串保留前导零。无需先请求短信、使用同一浏览器或保留申请记录。验证码的正确性、有效期和可用次数由亲邻判定。亲邻返回有效会话且本地保存成功后才切换登录状态。手机号和验证码不写入会话文件或请求日志。
+- `GET /api/doors`、`POST /api/open` 供网页和外部客户端共同使用。列表默认选中第一扇门，不显示占位项。列表为空时禁用开门按钮。网页显示名称和编号时去除首尾空白并将连续空白合并为一个空格。重名或名称与其他门禁带编号的标签相同时，附上实际的小区和门禁编号。带编号的标签仍有重名时，全列表加上序号。点击开门后直接提交一次请求，不弹出确认框。请求期间禁用开门按钮，结果在页面内显示。刷新和提交均使用原始的两个 ID，刷新时优先保留原选择，原门禁消失且仍有可用门禁时选中第一项并提示。只有点击开门才会发出指令。网页只在 opened 为布尔真时提示请求成功，结果不明时先核实门状态。刷新列表仍使用服务端的五分钟缓存。
+- `POST /api/logout` 提交空对象，直接清除本服务共享的 sessionId 和过期时间，仅保留设备标识。所有浏览器和 API 随即失去当前会话，不撤销亲邻上游会话。更换会话后重建门禁处理器和列表缓存。
+
+网页渲染前先校验整份门禁列表。任一编号缺失、类型错误或仅含空白，或任一非空名称字段的类型不是字符串时，列表和开门按钮保持禁用。刷新取得有效数据后恢复控件。判空不会改写原始编号。
+
+登录响应必须完整解析。优先采用 `sessionId` 或 `sessionID`，仅在两者都缺失时才使用 `token`。以 `data` 为第 0 层，遍历超过 12 层、嵌套 JSON 损坏、显式会话标识无效或所选优先级存在不同值时，返回 `login_failed`，保留原会话文件。沿用[归档协议](CLIENT.md)，短信应用 ID、签名密钥和手机号加密密钥固定为 `image/src/client.go` 中的 Go 常量，不读取环境变量。
+
+会话标识按上游返回的完整值保存、签名和发送。2026-12-20 成功登录并开门的会话以 `app:` 开头。客户端不增加、删除或强制要求该前缀。[第三方协议记录](https://github.com/ship-it-th1/qinlin-remote-open/blob/main/docs/PROTOCOL.md#32-field-rules) 也要求使用完整的会话字符串。不要手工更改有效会话的前缀或设备号。
 
 两份 Compose 配置均使用 `ghcr.io/norinq/qinlinopen_http_api:latest`。推送 `v*` 标签后，等 BuildImage 发布成功即可拉取新镜像。默认分支上的手动和定时发布也会更新 `latest`。普通分支推送只触发检查。
 
@@ -195,16 +205,21 @@ docker compose -f docker/docker-compose-testing.yml down
 
 ## 接口约定
 
-网页与外部客户端使用相同的门禁 URL、请求体和响应，共享列表缓存和并发开门限制。脚本无需本地令牌。网页使用 `X-Qinlin-Web: 1`、签名 Cookie 和 `X-Qinlin-View`，只接受缺省或单个 `same-origin` 的 `Sec-Fetch-Site`。静态网页仅通过按钮提交 `POST /api/open`，不提供 GET 开门链接。响应禁止缓存。
-
-- `GET /api/open` 的入口访问由反向代理控制。服务端按请求方法和路径识别该接口，日志只记录路径，不记录查询串中的两个 ID。服务端不检查浏览器来源、资源类型、预取标记、Cookie、网页标记或标签页视图。只要请求通过代理、服务端会话有效且提供匹配的两个 ID，跨站请求、图片加载、预取和刷新均可能实际开门。
-- `GET /api/doors` 与 `POST /api/open` 拒绝带 `Sec-Purpose` 或 `Purpose` 的请求。带网页标记时校验来源、签名 Cookie 和标签页视图。未带标记时，若含 `Origin`、`Referer`、`X-Qinlin-View`、`Sec-Fetch-Site`、`Sec-Fetch-Mode`、`Sec-Fetch-Dest`、`Sec-Fetch-User` 任一请求头或新旧登录、短信 Cookie，返回 403。其他反向代理 Cookie 不影响脚本调用。
+共有 6 个路径、7 种调用方式。所有响应使用 `Cache-Control: no-store`。POST 请求体为单个 JSON 对象，字段名区分大小写，拒绝重复、多余、缺失或空白字段。已有活动会话时，申请短信或再次登录会返回 409 `already_active`。
 
 | 方法与路径 | 输入 | 成功响应示例 |
 | --- | --- | --- |
+| GET /api/status | 无 | `{"active":true,"authorized":true,"readOnly":false}` |
+| POST /api/sms | `{"phone":"13000000000"}` | `true` |
+| POST /api/login | `{"phone":"13000000000","code":"012345"}` | `true` |
+| POST /api/logout | `{}` | `true` |
 | GET /api/doors | 无 | `{"doors":[{"communityId":"42","doorControlId":"7","communityName":"示例小区","doorName":"南门"}]}` |
 | GET /api/open?communityId=42&doorControlId=7 | 原始小区 ID 和门禁 ID，无请求体 | `{"opened":true}` |
 | POST /api/open | JSON 对象 `{"communityId":"42","doorControlId":"7"}` | `{"opened":true}` |
+
+`HEAD /api/status` 和 `HEAD /api/doors` 支持读取响应头。开门接口拒绝 HEAD。已识别路径使用不支持的方法时，按 [RFC 9110 第 15.5.6 节](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.6) 返回 405，并在 `Allow` 中列出允许的方法。旧路径仍返回 404。
+
+**GET 和 POST 开门均会发送真实指令。** 页面只在点击开门时调用 POST，不提供 GET 开门链接。后端不按浏览器来源、预取标记、Cookie 或标签页区分客户端。请在网关为全部路径设置[访问控制](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html#access-control)，防止[跨站请求](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)。不要将开门 URL 用于健康检查、资源加载或链接预览。
 
 GET 开门使用同一条 `GET /api/doors` 记录的 `communityId` 和 `doorControlId`。两个查询参数各传一次，顺序不限，按 URL 解码后的字符串精确匹配。缺少、空白、重复或多余参数、旧版 `door` 下标以及携带请求体均返回 400。两个 ID 未匹配同一扇授权门禁时返回 404。列表顺序变化不影响开门目标。HEAD 探测返回 405。GET 也会实际开门，客户端和代理应禁用预取、缓存和自动重试。
 
@@ -212,18 +227,29 @@ POST 的两个 ID 使用字符串以保留整数精度。开门请求体上限�
 
 | HTTP 状态 | error | 调用方处理 |
 | --- | --- | --- |
-| 401 | unauthorized | 确认服务已登录，网页重新加载以获取 Cookie |
+| 400 | invalid_input | 检查 POST 的 JSON 字段和字符串类型 |
+| 400 | invalid_phone | 检查手机号格式 |
+| 400 | invalid_code | 检查验证码是否为 4 至 8 位数字 |
 | 400 | invalid_door | 检查 `communityId` 和 `doorControlId`，GET 用查询参数，POST 用 JSON 字符串字段 |
+| 401 | unauthorized | 当前实例没有可用的会话标识，请登录 |
 | 404 | door_not_found | 核对账号门禁列表及缓存时间 |
+| 405 | method_not_allowed | 按响应头 `Allow` 选择方法，HEAD 响应没有正文 |
+| 409 | already_active | 已有活动会话，切换账号前先退出 |
+| 409 | busy | 正在处理其他会话请求或退出时仍有门禁请求在执行 |
 | 409 | open_in_progress | 已有开门请求执行中，先确认门状态 |
+| 429 | wait | 短信网关限流，稍后按需重试 |
+| 500 | save_failed | 检查服务日志和会话文件的写入权限 |
+| 502 | sms_failed | 申请短信失败，查看日志中的上游错误分类 |
+| 502 | login_failed | 亲邻登录失败或响应无有效会话，核对验证码和上游状态 |
 | 502 | session_expired | 网页重新登录，或更换有效亲邻会话并重启 |
 | 502 | upstream_error | 获取列表失败，检查网络和上游服务 |
 | 502 | open_unconfirmed | 未确认开门成功，先核实现场状态，避免重复发送 |
+| 503 | sms_config | 检查登录所用的内置手机号加密参数 |
 
 ## 请求生命周期
 
 - `image/src/main.go` 解析启动参数，调用会话加载和服务构造函数，负责监听端口和优雅退出。监听成功后先输出 `version=v0.0.3`，再按 IP 字符串排序去重，逐行输出 `listen IP:端口`，IPv6 地址使用方括号。[IPv6 链路本地地址](https://www.rfc-editor.org/rfc/rfc4007.html#section-11) 保留网卡名，例如 `[fe80::1%eth0]:8080`，避免不同链路上的同一地址被合并。地址取自进程所在网络命名空间的全部网卡，含回环地址。容器中通常显示 Pod 或容器地址。端口取自实际监听器，本机编译默认 8080，镜像编译默认 80。无法枚举地址时回退到监听器地址。仅在启动时采集一次，不改变通配监听行为。
-- `image/src/api.go` 配置 HTTP 服务，注册本地 API 路由，检查会话和网页请求来源、输入检查、并发控制、日志和响应。登录或退出成功后，按新会话更新门禁处理器。
+- `image/src/api.go` 配置 HTTP 服务，注册本地 API 路由，负责会话状态、输入检查、并发控制、日志和响应。登录或退出成功后，按新会话更新门禁处理器。
 - `image/src/web.go` 定位外置网页目录，注册首页、样式、脚本和图标路由，设置静态资源缓存和内容安全策略。
 - `image/src/client.go` 负责上游签名、HTTP 请求及响应解析，管理短信验证、登录、会话文件读写、会话切换和门禁缓存。首次查询或开门按需获取门禁列表，成功后缓存 5 分钟，最长不超过本地会话到期时间。授权变化可能延迟反映到列表，最终授权由上游判断。缓存命中时开门只调用一次上游开门接口。未单独探测会话。只有上游业务成功且状态为数字 1 才返回成功，实际门状态仍需现场确认。
 - 上游单次请求超时 15 秒，每次入站处理的上下文超时 20 秒。收到 SIGTERM 或中断信号后最多等待 25 秒以结束在途请求。真实时延受缓存和上游网络影响。
@@ -232,7 +258,7 @@ POST 的两个 ID 使用字符串以保留整数精度。开门请求体上限�
 
 服务只使用 Go 标准库。用 `CGO_ENABLED=0 go list -C image -deps ./src` 检查生产构建的依赖。手机号和验证码按长度及 ASCII 数字校验。上游提示按中英文关键词、分隔符和单词边界匹配，区分已失效和临期提醒。网页入口使用预编译的正则表达式校验转发前缀。
 
-- 启动时只解析一次会话 JSON，复用查重时读取的字段，校验标识和过期时间的类型。登录实例的视图签名在绑定门禁处理器时计算，退出时清除。Cookie 的到期时间和签名仍逐次校验。
+- 启动时只解析一次会话 JSON，复用查重时读取的字段，校验标识和过期时间的类型。申请短信不保留手机号、临时凭据、计时器或验证次数。
 - 状态、门禁列表、开门结果和错误响应使用固定结构编码，避免每次创建响应映射。上游请求直接写入协议要求的小写请求头。
 - 三个静态文件明确指定 UTF-8 的 HTML、CSS 和 JavaScript 类型。[ServeContent](https://pkg.go.dev/net/http#ServeContent) 无需再按扩展名查询[系统 MIME 类型表](https://pkg.go.dev/mime#TypeByExtension)。镜像的 `scratch` 运行层没有该系统表，这项优化在装有类型表的主机上更明显。
 
@@ -243,18 +269,18 @@ POST 的两个 ID 使用字符串以保留整数精度。开门请求体上限�
 - 小区按 ID 排序，每批最多并发查询 3 个。顶层数组和 `rows`、`list`、`items`、`records`、`data`、`groups` 及门禁查询的 `doors` 列表允许显式空数组和嵌套空分组。名称和编号按普通字段读取。列表中的嵌套 JSON 字符串解析失败或含重复字段时，整次刷新失败。
 - 门禁记录和各级所属分组中的 `communityId` 必须是与查询编号一致的字符串或数字。缺少该字段时沿用查询编号。小区编号冲突、列表中混有无法识别的记录或任一小区查询失败时，不缓存部分结果。
 - 并发请求共享一次刷新。网络查询期间不持有缓存锁，等待方可独立取消。刷新任务有独立的 20 秒超时，即使调用方断开也可继续完成列表查询。会话失效、退出或替换时取消该会话的后台刷新。已取消的请求不再启动新查询，发送上游请求前再次检查取消状态。开门指令仍绑定原始请求，不会自动重试，已发出的请求无法撤回。
-- 请求日志写入标准输出，记录方法、已知路径、状态码、耗时、缓存状态和上游错误类别。缓存状态包括命中、发起刷新、等待刷新和未使用。日志不记录请求头、查询串、请求体、会话内容或上游响应正文。`/api/sms` 记录每次请求，`/api/login` 和 `/api/logout` 记录失败请求。会话保存失败的日志包含 `error=save_failed`、`file=session.json` 和经转义的 `cause`，具体文件系统错误仅供服务端排查。
-- 短信请求在等待响应头或读取正文期间超时均记为 `sms_timeout`，另区分取消 `sms_canceled`、网络中断 `sms_network`、响应超过 1 MiB `sms_too_large`、格式异常 `sms_response`、上游 HTTP 错误和业务拒绝 `sms_rejected`。上游 HTTP 429 与本地限流均返回 429 `wait`。`GET /favicon.ico` 直接返回 204。
+- 请求日志写入标准输出，记录方法、已知路径、状态码、耗时、缓存状态及本地或上游错误类别。缓存状态包括命中、发起刷新、等待刷新和未使用。日志不记录请求头、查询串、请求体、会话内容或上游响应正文。`/api/sms`、`/api/login`、`/api/logout` 均记录成功和失败。登录保存成功后附带 `device_changed=true` 或 `false`，表示新旧设备号是否不同。会话保存失败的日志包含 `error=save_failed`、`file=session.json` 和经转义的 `cause`，具体文件系统错误仅供服务端排查。
+- 短信请求在等待响应头或读取正文期间超时均记为 `sms_timeout`，另区分取消 `sms_canceled`、网络中断 `sms_network`、响应超过 1 MiB `sms_too_large`、格式异常 `sms_response`、上游 HTTP 错误和业务拒绝 `sms_rejected`。网关返回 HTTP 429，或业务失败时返回码 429、消息字段包含“频繁”或“限流”，本地均返回 429 `wait`。其余业务拒绝保留 502 `sms_failed`。`GET /favicon.ico` 直接返回 204。
 
-[网页集成测试](../../image/tests/integration/web_test.go) 的 `recordedSMSSuccess` 记录 2026-12-19 短信网关 HTTP 200 响应中观察到的四个字段。`TestSMSResponse` 和 `TestWebLifecycle` 通过模拟 HTTP 传输回放该响应，验证 `data: null` 时申请成功、登录 Cookie 和后续模拟登录流程。仅短信申请响应来自实测，登录与门禁响应仍为模拟数据。测试不请求真实网关。
+[网页集成测试](../../image/tests/integration/web_test.go) 的 `recordedSMSSuccess` 记录 2026-12-19 短信网关 HTTP 200 响应中观察到的四个字段。`TestSMSResponse` 和 `TestWebLifecycle` 回放短信响应。`TestDirectLogin` 使用旧会话实测的 `code=401`、`success=false`，检查直接登录受拒后再次提交使用新设备号且只保存成功的那一对标识。`TestWebLifecycle` 核对首次登录、重启恢复和重新登录时的设备号，登录成功响应使用实测的数字 `code=0` 和虚构会话。`TestSMSResend` 覆盖取消、连续申请及网关限流后的重发和登录。所有上游请求均通过模拟传输完成。
 
 从仓库根目录运行 `go test -C image -race ./tests/...` 和 `go vet -C image ./...` 检查实现。详见[离线集成测试](../../image/tests/integration/readme.md)。Linux 上的 `TestService` 只编译一次服务，使用临时会话检查文件不可读或格式无效时的启动日志、隔离网络中的默认 8080 端口、非法端口输入、端口冲突、动态端口和 SIGTERM 退出。CI 先检查镜像的 `HTTP_PORT=80`，再显式清空容器的 `HTTP_PORT` 并访问容器 80 端口，验证镜像编译时设置的默认值。
 
-[路由与静态文件测试](../../image/tests/integration/routes_test.go) 覆盖旧入口停用、网页来源与视图检查、静态缓存和 304、同秒更新及按需读取。`TestWebLifecycle` 检查网页和直接调用是否共用门禁缓存，`TestLogRedaction` 统一检查门禁、登录和退出日志，`TestInvalidListNotCached` 检查损坏的小区和门禁列表及恢复后的缓存。可单独运行 `go test -C image -count=1 -run '^(TestDoorBrowserChecks|TestLogRedaction|TestInvalidListNotCached|TestStaticAssets|TestStaticFilesOnDemand|TestWebLifecycle)$' ./tests/integration`。
+[路由与静态文件测试](../../image/tests/integration/routes_test.go) 覆盖旧入口停用、网页和脚本使用相同接口、静态缓存和 304、同秒更新及按需读取。`TestAPIMethods` 核对 405、Allow 和 HEAD 探测，`TestDoorClients` 检查网页和直接调用是否共用门禁缓存，`TestLogRedaction` 统一检查门禁、登录和退出日志，`TestInvalidListNotCached` 检查损坏的小区和门禁列表及恢复后的缓存。可单独运行 `go test -C image -count=1 -run '^(TestAPIMethods|TestDoorClients|TestLogRedaction|TestInvalidListNotCached|TestStaticAssets|TestStaticFilesOnDemand|TestWebLifecycle)$' ./tests/integration`。
 
 在 Linux 上运行 `go test -C image -count=1 -v -run '^(TestSessionAccessOnDemand|TestSessionBindMounts|TestReadOnlySession|TestSessionTempDir|TestSessionWriteFailure|TestRestoreSessionFile)$' ./tests/integration`。`TestSessionAccessOnDemand` 用 [inotify](https://man7.org/linux/man-pages/man7/inotify.7.html) 检查启动、状态查询和申请短信阶段没有写方式打开文件。其余用例覆盖只读父目录、单文件挂载、保存失败和日志脱敏、恢复写权限后重试、临时目录不可用、首次保存清理及旧内容恢复。环境禁止创建命名空间或绑定挂载时，挂载测试会跳过。
 
-已安装 `google-chrome` 时，可在仓库根目录运行 `go test -C image -tags browser -count=1 -run '^(TestDoorLabels|TestSessionSaveErrorPage|TestSMSCountdown|TestBrowserSession)$' ./tests/integration`。`TestSessionSaveErrorPage` 验证登录和退出保存失败时的提示及界面状态。`TestDoorLabels` 检查重名门禁、原始编号、防重复提交、页面恢复和登录实例变化。`TestSMSCountdown` 检查延迟回调和按钮状态。`TestBrowserSession` 使用浏览器原生请求和 Cookie 访问本地服务，验证短信登录、门禁加载和退出。所有上游请求均由测试模拟。
+已安装 `google-chrome` 时，可在仓库根目录运行 `go test -C image -tags browser -count=1 -run '^(TestDoorLabels|TestSessionSaveErrorPage|TestSessionPageResponses|TestSMSButton|TestBrowserSession)$' ./tests/integration`。`TestSessionSaveErrorPage` 验证登录和退出保存失败时的提示及界面状态。`TestSessionPageResponses` 检查异常响应、无效门禁列表和刷新恢复。`TestDoorLabels` 检查重名门禁、原始编号、防重复提交、页面恢复和退出后清空原选择。`TestSMSButton` 检查申请结束后立即重发和网关限流提示。`TestBrowserSession` 使用浏览器原生请求，验证直接登录、门禁加载、重定向不重发和退出，检查页面未自动申请短信或发送专用请求头。所有上游请求均由测试模拟。
 
 ### 门禁列表实测与离线回放
 
@@ -279,8 +305,21 @@ go test -C image -count=1 -v -run '^TestRecordedDoors$' ./tests/integration
 
 [开门通信记录](../../image/tests/integration/testdata/open.json) 保存脱敏请求和响应。设备、会话、小区、门禁、物业电话和其他业务明细使用示例值，动态参数使用占位符。编号与离线列表中的第一扇示例门对应。
 
-`TestRecordedOpen` 使用模拟传输分别回放 GET 查询参数和 POST JSON 请求体指定同一对原始 ID 开门，核对两次列表查询及单次开门的请求顺序、参数、请求头、空正文和成功响应。运行以下命令无需真实会话，不会触发门禁。
+2026-12-20 21:09:53（北京时间），用户在网页选择门禁并提交，随后现场确认门锁已打开。[脱敏实测日志](../../image/tests/reports/2026-12-20-open.log) 记录了以下六次上游请求。耗时为该轮实测值。
+
+| 上游序号 | 操作 | HTTP 状态 | 业务结果 | 上游耗时 |
+| --- | --- | --- | --- | --- |
+| 1 | 用旧会话查询小区 | 200 | `code=401`，本地返回 `session_expired` | 521.76 ms |
+| 2 | 申请短信 | 200 | `code=0`，`success=true` | 559.58 ms |
+| 3 | 验证码登录 | 200 | `code=0`，会话保存成功 | 171.96 ms |
+| 4 | 查询小区 | 200 | `code=0`，1 个小区 | 60.02 ms |
+| 5 | 查询授权门禁 | 200 | `code=0`，2 扇门 | 66.17 ms |
+| 6 | 开门 | 200 | `code=0`，`openDoorState=1` | 78.28 ms |
+
+本地 `POST /api/open` 命中列表缓存，耗时 78.47 ms。临时采集器只允许一次上游开门，随后两次本地提交均记录 `blocked=already_sent` 并返回 502，没有发出新指令。正式服务只限制并发，完成后再次调用会发送新指令。该次实测发生在修复登录设备号复用之前，设备号更新另用隔离的模拟登录验证。
+
+`TestRecordedOpen` 使用脱敏通信样本，GET 从空缓存开始，POST 先查询列表再开门。两种方式各核对两次列表请求和一次开门请求的顺序、参数、请求头、空正文和响应。下列命令从仓库根目录运行，覆盖旧会话失效、登录、设备号保存、列表和开门回放及日志脱敏。无需真实会话，不会发送短信或操作门禁。
 
 ```sh
-go test -C image -count=1 -v -run '^TestRecordedOpen$' ./tests/integration
+go test -C image -count=1 -v -run '^(TestDirectLogin|TestWebLifecycle|TestRecordedDoors|TestRecordedOpen|TestLogRedaction)$' ./tests/integration
 ```

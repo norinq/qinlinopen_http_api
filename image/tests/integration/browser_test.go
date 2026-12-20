@@ -25,10 +25,10 @@ func TestDoorLabels(t *testing.T) {
 	  {communityId:"42", communityName:"小 区", doorControlId:"3", doorName:"北门"}
 	];
 	// 模拟成功响应，让异步 json 方法返回指定的测试数据。
-	const response = data => ({ok:true, headers:new Headers(), json:async () => data});
+	const response = data => ({ok:true, json:async () => data});
 	const opens = [];
 	let prompts = 0;
-	let viewID = "first";
+	let active = true;
 	let offline = false;
 	// 记录意外弹窗并取消操作。
 	window.confirm = () => { prompts++; return false; };
@@ -36,9 +36,7 @@ func TestDoorLabels(t *testing.T) {
 	window.fetch = async (path, options) => {
 	  if (path === "api/status") {
 	    if (offline) throw new Error("offline");
-	    const state = response({active:true,authorized:true});
-	    state.headers.set("X-Qinlin-View", viewID);
-	    return state;
+	    return response({active,authorized:active});
 	  }
 	  if (path === "api/doors") return response({doors:rows});
 	  if (path === "api/open" && options.method === "POST") {
@@ -90,8 +88,11 @@ func TestDoorLabels(t *testing.T) {
 	    document.body.textContent = "selection lost after retry: " + $("doors").value;
 	    return;
 	  }
-	  // 登录实例变化后，即使门禁编号相同也不沿用旧选择。
-	  viewID = "second";
+	  // 切换到未登录状态时清除原选择。
+	  active = false;
+	  await run(status);
+	  if ($("login").hidden || !$("open").disabled) return;
+	  active = true;
 	  await run(status);
 	  if ($("doors").value !== "0" || opens.length !== 4) return;
 	  rows.splice(0, rows.length,
@@ -118,7 +119,7 @@ func TestDoorLabels(t *testing.T) {
 func TestSessionSaveErrorPage(t *testing.T) {
 	const fixture = `
 	let active = false;
-	const response = data => ({ok:!data.error, headers:new Headers(), json:async () => data});
+	const response = data => ({ok:!data.error, json:async () => data});
 	// 模拟登录和退出真正保存时才失败。
 	window.fetch = async path => {
 	  if (path === "api/status") return response({active, authorized:active});
@@ -126,7 +127,6 @@ func TestSessionSaveErrorPage(t *testing.T) {
 	  if (path === "api/login" || path === "api/logout") return response({error:"save_failed"});
 	  throw new Error("Unexpected request");
 	};
-	window.confirm = () => true;
 	window.addEventListener("pageshow", () => setTimeout(async () => {
 	  if ($("login").hidden) return;
 	  $("phone").value = "13000000000";
@@ -150,52 +150,100 @@ func TestSessionSaveErrorPage(t *testing.T) {
 	}
 }
 
-// TestSMSCountdown 模拟计时器在后台暂停，检查恢复后只更新重发按钮。
-func TestSMSCountdown(t *testing.T) {
+// TestSessionPageResponses 验证异常响应不会被当成操作成功，切换共享会话时清空旧表单。
+func TestSessionPageResponses(t *testing.T) {
 	const fixture = `
-	let now = 100000, tick;
-	// 固定时间并手动触发倒计时。
-	Date.now = () => now;
-	window.setInterval = callback => { tick = callback; return 1; };
-	window.clearInterval = () => { tick = null; };
-	// 模拟未登录状态和成功的短信申请。
-	window.fetch = async path => ({ok:true, headers:new Headers(), json:async () =>
-	  path === "api/status" ? {active:false} : true});
-	// 短信受理后模拟两次延迟回调。
+	let active = false;
+	let rows = [];
+	const response = data => ({ok:true, json:async () => data});
+	window.fetch = async path => {
+	  if (path === "api/status") return response({active});
+	  if (path === "api/doors") return response({doors:rows});
+	  if (path === "api/sms") return response(false);
+	  if (path === "api/login") return response("true");
+	  if (path === "api/logout") return response(null);
+	  throw new Error("Unexpected request");
+	};
 	window.addEventListener("pageshow", () => setTimeout(async () => {
 	  $("phone").value = "13000000000";
+	  $("code").value = "012345";
 	  $("send").click();
 	  await new Promise(resolve => setTimeout(resolve, 0));
-	  if (!$("send").disabled || !tick) return;
-	  $("phone").disabled = true;
-	  now += 45000;
-	  tick();
-	  if (!$("phone").disabled || $("send").textContent !== "15 秒后重发") return;
-	  now += 16000;
-	  tick();
-	  if (!tick && !$("send").disabled && $("send").textContent === "获取验证码") {
-	    document.body.textContent = "countdown passed";
+	  if ($("message").className !== "error") return;
+	  $("login").requestSubmit();
+	  await new Promise(resolve => setTimeout(resolve, 0));
+	  if ($("login").hidden || !$("code").value || $("message").className !== "error") return;
+	  active = true;
+	  await run(status);
+	  if ($("panel").hidden || $("phone").value || $("code").value) return;
+	  $("logout").click();
+	  await new Promise(resolve => setTimeout(resolve, 0));
+	  if ($("panel").hidden || $("message").className !== "error" ||
+	      !$("hint").textContent.includes("暂无可用门禁")) return;
+	  const door = {communityId:"42", doorControlId:"7"};
+	  for (const invalid of [{communityId:" "}, {doorControlId:"\t"}, {doorName:{}}, {communityName:[]}]) {
+	    rows = [door, {...door, ...invalid}];
+	    await run(list);
+	    if (!$("doors").disabled || $("doors").options.length || !$("open").disabled ||
+	        !$("hint").textContent.includes("未能获取") || $("message").className !== "error") {
+	      document.body.textContent = "invalid door accepted: " + JSON.stringify(invalid);
+	      return;
+	    }
+	  }
+	  rows = [door];
+	  await run(list);
+	  if ($("open").disabled || $("doors").options.length !== 1 || $("message").textContent) return;
+	  active = "false";
+	  await run(status);
+	  if ($("panel").hidden && $("login").hidden && !$("retry").hidden && $("message").className === "error") {
+	    document.body.textContent = "session responses passed";
 	  }
 	}, 0));`
-	if dom := browserPage(t, "/", fixture); !strings.Contains(dom, "<body>countdown passed</body>") {
-		t.Fatalf("unexpected countdown: %s", dom)
+	if dom := browserPage(t, "/", fixture); !strings.Contains(dom, "<body>session responses passed</body>") {
+		t.Fatalf("unexpected session response handling: %s", dom)
 	}
 }
 
-// TestBrowserSession 让浏览器自行收发 Cookie，使用本地服务和模拟上游完成登录、查询门禁、模拟开门和退出。
+// TestSMSButton 验证短信请求结束后可立即重发，网关限流只显示错误提示。
+func TestSMSButton(t *testing.T) {
+	const fixture = `
+	let sends = 0;
+	window.fetch = async (path, options) => {
+	  if (path === "api/status") return {ok:true, json:async () => ({active:false})};
+	  if (path !== "api/sms" || options.method !== "POST" ||
+	      JSON.parse(options.body).phone !== "13000000000") throw new Error("unexpected request");
+	  sends++;
+	  if (sends === 2) return {ok:false,json:async () => ({error:"wait"})};
+	  return {ok:true,json:async () => true};
+	};
+	window.addEventListener("pageshow", () => setTimeout(async () => {
+	  $("phone").value = "13000000000";
+	  for (const i of [1,2,3]) {
+	    $("send").click();
+	    await new Promise(resolve => setTimeout(resolve, 0));
+	    const expected = i === 2 ? "发送过于频繁" : "验证码已申请";
+	    if (sends !== i || $("send").disabled || $("send").textContent !== "获取验证码" ||
+	        !$("message").textContent.includes(expected)) return;
+	  }
+	  document.body.textContent = "SMS button passed";
+	}, 0));`
+	if dom := browserPage(t, "/", fixture); !strings.Contains(dom, "<body>SMS button passed</body>") {
+		t.Fatalf("unexpected SMS button state: %s", dom)
+	}
+}
+
+// TestBrowserSession 使用浏览器原生请求和模拟上游完成直接登录、查询门禁、模拟开门和退出。
 func TestBrowserSession(t *testing.T) {
 	const fixture = `
-	// 等待页面的异步操作结束，保留浏览器原生的 fetch 和 Cookie 行为。
+	// 等待页面的异步操作结束，使用浏览器原生的 fetch 发送普通 API 请求。
 	async function ready() {
 	  while (busy) await new Promise(resolve => setTimeout(resolve, 10));
 	}
-	// 首次状态查询结束后模拟表单操作，只确认退出登录。
+	// 首次状态查询后直接提交已有验证码，登录流程不应申请短信或弹出确认框。
 	window.addEventListener("pageshow", () => setTimeout(async () => {
 	  await ready();
 	  if ($("login").hidden) return;
 	  $("phone").value = "13000000000";
-	  $("send").click();
-	  await ready();
 	  $("code").value = "012345";
 	  $("login").requestSubmit();
 	  await ready();
@@ -203,7 +251,14 @@ func TestBrowserSession(t *testing.T) {
 	  $("open").click();
 	  await ready();
 	  if (!$("message").textContent.includes("开门请求成功")) return;
-	  window.confirm = text => text.startsWith("退出");
+	  // 模拟代理重定向开门请求，浏览器不应向新地址重新提交。
+	  const nativeFetch = window.fetch;
+	  window.fetch = (path, options) => nativeFetch(path === "api/open" ? "api/redirect" : path, options);
+	  $("open").click();
+	  await ready();
+	  window.fetch = nativeFetch;
+	  if (!$("message").textContent.includes("无法确认开门结果")) return;
+	  window.confirm = () => { throw new Error("unexpected confirmation"); };
 	  $("logout").click();
 	  await ready();
 	  if (!$("login").hidden && !(await api("status")).active) document.body.textContent = "session checks passed";
@@ -226,6 +281,9 @@ func browserPage(t *testing.T, entry, fixture string) string {
 	prefix := strings.TrimSuffix(entry, "/")
 	proxy := http.StripPrefix(prefix, h)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == prefix+"/api/sms" || r.Header.Get("X-Qinlin-Web") != "" || r.Header.Get("X-Qinlin-View") != "" || len(r.Cookies()) != 0 {
+			t.Errorf("unexpected SMS request or browser credentials for %s", r.URL.Path)
+		}
 		if entry == prefix {
 			r.Header.Set("X-Forwarded-Prefix", prefix)
 		}
@@ -240,6 +298,10 @@ func browserPage(t *testing.T, entry, fixture string) string {
 		case prefix + "/assets/check.js":
 			w.Header().Set("Content-Type", "text/javascript")
 			io.WriteString(w, `if (getComputedStyle(document.body).display !== "grid") throw Error("missing CSS");`+fixture)
+		case prefix + "/api/redirect":
+			http.Redirect(w, r, prefix+"/api/replayed", http.StatusTemporaryRedirect)
+		case prefix + "/api/replayed":
+			t.Error("browser replayed the redirected request")
 		default:
 			proxy.ServeHTTP(w, r)
 		}

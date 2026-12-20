@@ -75,7 +75,7 @@ jobs:
           curl -fsS --retry 5 --retry-connrefused --max-time 5 -o /dev/null "$base/"
           curl -fsS --max-time 5 -o /dev/null "$base/assets/login.css"
           curl -fsS --max-time 5 "$base/assets/login.js" | grep -Fq 'fetch("api/"'
-          curl -fsS --max-time 5 -H 'X-Qinlin-Web: 1' "$base/api/status" |
+          curl -fsS --max-time 5 "$base/api/status" |
             jq -e '.active == false and .authorized == false and .readOnly == false'
           test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$base/doors")" = 404
           status=$(curl -sS --max-time 5 \

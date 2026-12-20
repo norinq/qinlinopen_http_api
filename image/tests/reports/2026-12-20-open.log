@@ -1,0 +1,35 @@
+# 亲邻单次开门实测　2026-12-20　北京时间 UTC+08:00
+# 现场反馈　操作人确认门锁已打开。1 个小区，2 扇授权门禁。
+# 上游序号 6 是唯一发出的开门指令。其后两条 blocked=already_sent 由临时采集器拦截。
+# 相邻 502 为本地测试结果，未再次联系亲邻。时间和字节数只反映本次观测。
+# 日志只保留接口路径、计数、耗时和状态。短横线表示没有记录到该状态值。
+=== RUN   TestLiveDoorService
+2026/12/20 21:07:42.355539 listen=127.0.0.1:8080 live=true max_open=1 session_present=true
+2026/12/20 21:07:43.371053 local=/api/status status=200 duration=88.591µs
+2026/12/20 21:07:43.383759 upstream=1 start method=POST path=/api/app/user/v2/communityInfo query_fields=1 body_bytes=129
+2026/12/20 21:07:43.905527 upstream=1 end path=/api/app/user/v2/communityInfo status=200 duration=521.759952ms read_bytes=114 code=401 success=false openDoorState=-
+2026/12/20 21:07:43.905627 method="GET" path=/api/doors status=502 duration=522.024558ms cache=miss error=session_expired
+2026/12/20 21:08:44.354291 local=/api/status status=200 duration=20.158µs
+2026/12/20 21:08:44.474255 local=/api/status status=200 duration=23.172µs
+2026/12/20 21:08:51.048578 upstream=2 start method=POST path=/member/sms/sendSecurityCode query_fields=0 body_bytes=24
+2026/12/20 21:08:51.608168 upstream=2 end path=/member/sms/sendSecurityCode status=200 duration=559.582693ms read_bytes=57 code=0 success=true openDoorState=-
+2026/12/20 21:08:51.608227 method="POST" path=/api/sms status=200 duration=559.822684ms error=-
+2026/12/20 21:09:50.080142 upstream=3 start method=POST path=/api/app/v1/login query_fields=1 body_bytes=182
+2026/12/20 21:09:50.252108 upstream=3 end path=/api/app/v1/login status=200 duration=171.962361ms read_bytes=99 code=0 success=- openDoorState=-
+2026/12/20 21:09:50.257347 local=/api/login status=200 duration=177.437313ms
+2026/12/20 21:09:50.269881 upstream=4 start method=POST path=/api/app/user/v2/communityInfo query_fields=1 body_bytes=129
+2026/12/20 21:09:50.329917 upstream=4 end path=/api/app/user/v2/communityInfo status=200 duration=60.017537ms read_bytes=525 code=0 success=- openDoorState=-
+2026/12/20 21:09:50.330110 upstream=5 start method=POST path=/api/app/user/v2/queryUserDoorByCacheNew query_fields=1 body_bytes=707
+2026/12/20 21:09:50.396340 upstream=5 end path=/api/app/user/v2/queryUserDoorByCacheNew status=200 duration=66.173287ms read_bytes=567 code=0 success=- openDoorState=-
+2026/12/20 21:09:50.396458 method="GET" path=/api/doors status=200 duration=126.69365ms cache=miss error=-
+2026/12/20 21:09:53.031199 upstream=6 start method=POST path=/api/open/doorcontrol/v2/open query_fields=8 body_bytes=0
+2026/12/20 21:09:53.109484 upstream=6 end path=/api/open/doorcontrol/v2/open status=200 duration=78.28128ms read_bytes=158 code=0 success=- openDoorState=1
+2026/12/20 21:09:53.109550 method="POST" path=/api/open status=200 duration=78.466237ms cache=hit error=-
+2026/12/20 21:10:00.148676 upstream=open blocked=already_sent
+2026/12/20 21:10:00.148726 method="POST" path=/api/open status=502 duration=120.19µs cache=hit error=open_unconfirmed
+2026/12/20 21:10:02.709900 upstream=open blocked=already_sent
+2026/12/20 21:10:02.709949 method="POST" path=/api/open status=502 duration=121.108µs cache=hit error=open_unconfirmed
+2026/12/20 21:10:19.576511 method="GET" path=/api/doors status=200 duration=84.114µs cache=hit error=-
+2026/12/20 21:19:11.175328 stopped upstream_requests=6 open_attempted=true
+--- PASS: TestLiveDoorService (688.82s)
+PASS

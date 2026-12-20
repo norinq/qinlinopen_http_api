@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/aes"
-	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/hex"
@@ -186,7 +185,6 @@ func sessionExpired(message, msg string) bool {
 type Session struct {
 	DeviceID string   `json:"deviceId"`
 	ID       string   `json:"sessionId"`
-	WebID    string   `json:"webId,omitempty"`
 	Expiry   *float64 `json:"expireTime_ms"`
 }
 
@@ -206,6 +204,17 @@ func foldSessionRune(r rune) rune {
 	return first
 }
 
+// newDeviceSession 生成只含随机设备标识的会话，首次启动和每次登录使用相同的 UUID v4 格式。
+func newDeviceSession() (Session, error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return Session{}, err
+	}
+	id[6] = id[6]&15 | 64
+	id[8] = id[8]&63 | 128
+	return Session{DeviceID: hex.EncodeToString(id[:])}, nil
+}
+
 // ReadSession 校验并读取普通会话文件，拒绝重复字段及无效标识。
 // 文件不存在时仅在内存中生成设备标识，首次成功保存时才写入磁盘。
 func ReadSession(path string) (Session, error) {
@@ -214,13 +223,7 @@ func ReadSession(path string) (Session, error) {
 		return Session{}, err
 	}
 	if f == nil {
-		var id [16]byte
-		if _, err := rand.Read(id[:]); err != nil {
-			return Session{}, err
-		}
-		id[6] = id[6]&15 | 64
-		id[8] = id[8]&63 | 128
-		return Session{DeviceID: hex.EncodeToString(id[:])}, nil
+		return newDeviceSession()
 	}
 	b, err := readSessionData(f)
 	if err := errors.Join(err, f.Close()); err != nil {
@@ -233,7 +236,7 @@ func ReadSession(path string) (Session, error) {
 	}
 	// 复用已解析的对象，顶层字段按 encoding/json 的大小写规则匹配与查重。
 	var s Session
-	ids := map[string]*string{"DEVICEID": &s.DeviceID, "SESSIONID": &s.ID, "WEBID": &s.WebID}
+	ids := map[string]*string{"DEVICEID": &s.DeviceID, "SESSIONID": &s.ID}
 	seen := map[string]bool{}
 	for key, value := range fields {
 		name := strings.Map(foldSessionRune, key)
@@ -1054,6 +1057,16 @@ func (c *client) sms(ctx context.Context, phone string) error {
 		result["code"] = json.Number(code)
 	}
 	if _, err := checkResult(result); err != nil {
+		// 网关也会用 HTTP 200 和业务失败消息表示限流。
+		if field(result, "code") == "429" {
+			return smsWait
+		}
+		for _, key := range []string{"message", "msg"} {
+			msg := field(result, key)
+			if strings.Contains(msg, "频繁") || strings.Contains(msg, "限流") {
+				return smsWait
+			}
+		}
 		return errors.New("sms_rejected")
 	}
 	return nil
@@ -1121,15 +1134,10 @@ func loginID(data any) string {
 	return token
 }
 
-// sessionManager 管理当前亲邻会话和待验证的短信凭据，调用方串行处理登录变更。
+// sessionManager 管理当前亲邻会话，调用方串行处理登录变更。
 type sessionManager struct {
-	path           string
-	current        *client
-	phone          string
-	challenge      string
-	lastSMSAttempt time.Time
-	sent           time.Time
-	attempts       int
+	path    string
+	current *client
 }
 
 // newSessionManager 用启动时读到的会话建立首个客户端。
@@ -1137,7 +1145,7 @@ func newSessionManager(path string, s Session, transport http.RoundTripper) *ses
 	return &sessionManager{path: path, current: newClient(s, transport)}
 }
 
-// guestSession 在退出、申请短信和登录时仅保留设备标识。
+// guestSession 在退出和申请短信时仅保留当前设备标识。
 func (m *sessionManager) guestSession() Session {
 	return Session{DeviceID: m.current.session.DeviceID}
 }
@@ -1153,61 +1161,41 @@ func (m *sessionManager) replace(s Session) error {
 	}
 	m.current.invalidate()
 	m.current = &client{session: s, http: m.current.http}
-	m.phone, m.challenge = "", ""
 	return nil
 }
 
 var (
 	smsConfig   = errors.New("sms_config")
-	smsNonce    = errors.New("sms nonce")
 	invalidCode = errors.New("invalid_code")
 )
 
-// requestSMS 限制申请频率，仅在上游受理后替换当前验证凭据。
+// requestSMS 每次申请只调用一次短信网关，发送频率由网关决定。
 func (m *sessionManager) requestSMS(ctx context.Context, phone string) error {
-	if encryptMobile(phone) == "" {
-		return smsConfig
-	}
-	if time.Since(m.lastSMSAttempt) < time.Minute {
-		return smsWait
-	}
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return smsNonce
-	}
 	if err := ctx.Err(); err != nil {
 		return smsFailure(err)
 	}
-	// 失败的重发计入冷却期，同时保留上一次有效的验证码和尝试次数。
-	m.lastSMSAttempt = time.Now()
-	if err := m.guest().sms(ctx, phone); err != nil {
-		return err
-	}
-	m.sent, m.phone, m.attempts = time.Now(), phone, 0
-	m.challenge = hex.EncodeToString(nonce[:])
-	return nil
+	return m.guest().sms(ctx, phone)
 }
 
-// login 核对短信凭据并提交一次登录请求，返回待保存的会话。
-func (m *sessionManager) login(ctx context.Context, phone, code, challenge string) (Session, error) {
+// login 直接用手机号和验证码请求亲邻登录，不依赖本进程的短信申请记录。
+func (m *sessionManager) login(ctx context.Context, phone, code string) (Session, error) {
+	if len(code) < 4 || len(code) > 8 || !digits(code) {
+		return Session{}, invalidCode
+	}
 	encrypted := encryptMobile(phone)
 	if encrypted == "" {
 		return Session{}, smsConfig
 	}
-	if m.challenge == "" || !hmac.Equal([]byte(challenge), []byte(m.challenge)) ||
-		len(code) < 4 || len(code) > 8 || !digits(code) || phone != m.phone || time.Since(m.sent) >= 5*time.Minute || m.attempts >= 3 {
-		return Session{}, invalidCode
+	// 每次尝试都用独立的设备标识，登录成功后由 replace 将它和新会话一起保存。
+	s, err := newDeviceSession()
+	if err != nil {
+		return Session{}, err
 	}
-	m.attempts++
-	c := m.guest()
+	c := &client{session: s, http: m.current.http}
 	data, err := c.post(ctx, "app/v1/login", map[string]any{"mobile": encrypted, "smsCode": code, "appChannel": 1})
 	if err != nil {
 		return Session{}, err
 	}
-	// 上游复用会话编号时仍要区分连续两次登录。
-	s := c.session
-	s.WebID = m.challenge
-	m.phone, m.challenge = "", ""
 	s.ID = loginID(data)
 	if s.ID == "" {
 		return Session{}, failed
