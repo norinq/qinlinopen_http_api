@@ -61,18 +61,50 @@ func TestService(t *testing.T) {
 		if err = cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		line, err := bufio.NewReader(stdout).ReadString('\n')
-		_, addr, _ := strings.Cut(line, "监听 ")
-		endpoint, parseErr := netip.ParseAddrPort(strings.TrimSpace(addr))
-		if err != nil || parseErr != nil || !endpoint.Addr().IsUnspecified() || endpoint.Port() == 0 {
-			cancel()
-			cmd.Wait()
-			t.Fatal(line, err)
+		reader := bufio.NewScanner(stdout)
+		if !reader.Scan() || !strings.HasSuffix(reader.Text(), " version=v0.0.3") {
+			t.Errorf("unexpected version line: %s", reader.Text())
+		}
+		if err = cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Error(err)
+		}
+		addrs, err := net.InterfaceAddrs()
+		if err != nil {
+			t.Error(err)
+		}
+		addresses := make(map[netip.Addr]bool)
+		for _, a := range addrs {
+			if prefix, err := netip.ParsePrefix(a.String()); err == nil && !prefix.Addr().IsUnspecified() {
+				addresses[prefix.Addr().Unmap()] = false
+			}
+		}
+		var port uint16
+		var previous string
+		for reader.Scan() {
+			_, addr, _ := strings.Cut(reader.Text(), " listen ")
+			endpoint, err := netip.ParseAddrPort(addr)
+			ip := endpoint.Addr()
+			if ip.Is6() && ip.IsLinkLocalUnicast() && ip.Zone() == "" {
+				t.Errorf("missing IPv6 zone: %s", addr)
+			}
+			_, known := addresses[ip.WithZone("")]
+			if err != nil || !known || ip.String() <= previous || endpoint.Port() == 0 || (port != 0 && port != endpoint.Port()) {
+				t.Errorf("unexpected listen line: %s", reader.Text())
+				break
+			}
+			port = endpoint.Port()
+			previous = ip.String()
+			addresses[ip.WithZone("")] = true
+		}
+		for ip, seen := range addresses {
+			if !seen {
+				t.Errorf("missing listen address: %s", ip)
+			}
 		}
 		if info, err := os.Stat(filepath.Join(dir, "config")); err != nil || !info.IsDir() {
 			t.Error("missing configured session directory")
 		}
-		if err = cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		if err = reader.Err(); err != nil {
 			t.Error(err)
 		}
 		if err = cmd.Wait(); err != nil {

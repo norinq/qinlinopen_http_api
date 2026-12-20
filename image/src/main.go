@@ -9,10 +9,55 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"syscall"
 	"time"
 )
+
+const version = "v0.0.3"
+
+// logListen 在通配监听成功后列出当前网络命名空间的地址，端口取自实际监听器。
+func logListen(addr net.Addr) {
+	log.Printf("version=%s", version)
+	_, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		log.Printf("listen %s", addr)
+		return
+	}
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		log.Printf("获取网卡地址失败: %v", err)
+	}
+	var ips []string
+	for _, iface := range interfaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			log.Printf("获取网卡 %s 地址失败: %v", iface.Name, err)
+			continue
+		}
+		for _, a := range addrs {
+			network, ok := a.(*net.IPNet)
+			if !ok || network.IP.IsUnspecified() {
+				continue
+			}
+			ip := network.IP.String()
+			// 不同链路上可以有相同的 IPv6 链路本地地址。
+			if network.IP.To4() == nil && network.IP.IsLinkLocalUnicast() {
+				ip += "%" + iface.Name
+			}
+			ips = append(ips, ip)
+		}
+	}
+	if len(ips) == 0 {
+		log.Printf("listen %s", addr)
+		return
+	}
+	slices.Sort(ips)
+	for _, ip := range slices.Compact(ips) {
+		log.Printf("listen %s", net.JoinHostPort(ip, port))
+	}
+}
 
 // main 读取本地会话，启动 HTTP 服务并等待退出信号。
 func main() {
@@ -38,7 +83,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("亲邻 HTTP API 监听 %s", listener.Addr())
+	logListen(listener.Addr())
 	// 在后台处理请求，让主协程收到退出信号后可以等待在途请求结束。
 	go func() {
 		if err := srv.Serve(listener); !errors.Is(err, http.ErrServerClosed) {

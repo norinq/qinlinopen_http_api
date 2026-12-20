@@ -24,7 +24,7 @@ export HTTP_PORT=8080
 
 Go 服务不验证本地 API Token，已移除 `-print-api-token`、`QINLIN_API_TOKEN` 和 `/api/unlock`。任何可直连后端的调用方都能使用当前账号的门禁。服务默认监听 `:8080`，两份 Compose 配置仅向宿主机回环地址发布端口。请限制容器网络访问，并在反向代理上保护网页、静态资源和全部 API。亲邻会话只由服务端保存和使用。
 
-以下示例放在独立 HTTPS 站点的 Nginx server 中。将 `REPLACE_WITH_RANDOM_TOKEN` 换成高熵随机值，也可使用多级路径。访问入口以 `/` 结尾，例如 `/home/entry/`。代理把入口前缀去掉再转发，后端始终从 `/` 提供服务。网页使用相对地址，脚本和接口自动解析为 `/home/entry/assets/login.js` 和 `/home/entry/api/doors` 等路径。入口缺少末尾斜杠时应由代理重定向到带斜杠的地址。
+以下示例放在独立 HTTPS 站点的 Nginx server 中。将 `REPLACE_WITH_RANDOM_TOKEN` 换成高熵随机值，也可使用多级路径。访问入口以 `/` 结尾，例如 `/home/entry/`。代理把入口前缀去掉再转发，后端始终从 `/` 提供服务。网页使用相对地址，脚本和接口自动解析为 `/home/entry/assets/login.js` 和 `/home/entry/api/doors` 等路径。未传递入口前缀时，代理应将缺少末尾斜杠的入口重定向到带斜杠的地址。
 
 登录和短信 Cookie 省略 Path，由浏览器按照 [RFC 6265 第 5.1.4 节](https://www.rfc-editor.org/rfc/rfc6265#section-5.1.4) 取外部请求所在目录，如 `/home/entry/api`。同一入口的状态查询、登录和退出使用相同的 Cookie 作用路径。无需 `proxy_cookie_path` 或转发前缀请求头。Cookie 名称已更新，避免旧版较长路径的同名值优先匹配。升级后刷新网页即可复用服务端已有会话。
 
@@ -33,6 +33,7 @@ location ^~ /REPLACE_WITH_RANDOM_TOKEN/ {
     access_log off;
     proxy_pass http://127.0.0.1:8080/;
     proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix "";
     proxy_cache off;
     proxy_next_upstream off;
 }
@@ -41,13 +42,61 @@ location / { return 404; }
 
 脚本直接请求前缀下的 `api/doors` 或 `api/open?communityId=42&doorControlId=7`，无需 Authorization 头。后者会真实开门。路径凭据可能出现在浏览器历史、访问日志和监控中，勿公开链接，检查各层日志脱敏，泄露后更换前缀。网页响应使用 `Referrer-Policy: no-referrer`。避免其他站点或代理规则直接转发到后端。连接亲邻服务器仍使用 HTTPS。
 
+### 可选的 X-Forwarded-Prefix
+
+当网关把 `/gate` 和 `/gate/` 都转发为 `/` 时，可用 `X-Forwarded-Prefix: /gate` 告知服务外部目录。只有首页使用这个头。服务在 `<head>` 后插入 [同源 base 元素](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/base)，例如 `<base href="/gate/">`。浏览器据此解析 CSS、JS 和 fetch，地址栏无需重定向。仅动态首页使用 `base-uri 'self'`，保留其余 CSP 和 `no-referrer`。不改变路径匹配、身份验证或 Cookie 规则。无此头时保留原始静态首页。
+
+只接受单个以斜杠开头的值，允许根路径、单级或多级目录以及一个末尾斜杠。目录段仅允许英文字母、数字、下划线、短横线和波浪号。空值、重复请求头、空段、点、百分号转义、查询串等均使首页返回 400。该限制只适用于使用此头的入口。
+
+以下 Helm 模板沿用两个 HTTPS 监听器和同命名空间 Service，假定 Service 端口为 8080。将 `httpRoute.prefix` 设为带前导斜杠、不带末尾斜杠的路径字符串，如 `/home/REPLACE_WITH_RANDOM_TOKEN`。已有路由只需合并匹配条件和过滤器，保留已有的访问控制。使用 [RequestHeaderModifier.set](https://gateway-api.sigs.k8s.io/guides/user-guides/http-header-modifier/) 覆盖客户端值，结合 [URLRewrite](https://gateway-api.sigs.k8s.io/guides/user-guides/http-redirect-rewrite/) 去掉相同前缀。
+
+```yaml
+{{- $prefix := required "httpRoute.prefix is required" .Values.httpRoute.prefix }}
+{{- if not (regexMatch "^(/[A-Za-z0-9_~-]+)+$" $prefix) }}
+{{- fail "invalid httpRoute.prefix" }}
+{{- end }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  parentRefs:
+    - name: main-gateway
+      sectionName: https
+    - name: main-gateway
+      sectionName: https-ip
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ $prefix | quote }}
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - name: X-Forwarded-Prefix
+                value: {{ $prefix | quote }}
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+      backendRefs:
+        - name: {{ .Release.Name }}
+          port: 8080
+```
+
+仅允许可信代理连接后端。不使用此功能的代理应删除客户端传来的同名头，以上 Nginx 示例用 [proxy_set_header 的空值](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header) 实现。前缀会出现在 HTTPRoute、请求头和动态首页正文中，限制资源读取权限，避免记录敏感信息。动态首页设置 `Cache-Control: no-store`，不返回 ETag 或 Last-Modified，首页按前缀声明 Vary。动态首页使用零修改时间调用 `http.ServeContent`，静态页的验证器不会触发 304。按 [RFC 9110 第 13.1 节](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1)，动态首页的 GET 和 HEAD 请求带 `If-None-Match: *` 时返回 304，带不匹配的 `If-Match` 时返回 412。关闭外层代理对首页的强制缓存，上线时清除旧缓存。旧网页中的根绝对路径不受 base 影响，需同时更新镜像及挂载的网页文件。
+
+运行 `go test -C image -count=1 -run '^(TestForwardedPrefix|TestProxyCookiePaths)$' ./tests/integration` 检查前缀、条件请求和 Cookie。安装 google-chrome 后运行 `go test -C image -tags browser -count=1 -run '^TestBrowserSession$' ./tests/integration`，用模拟会话检查根路径、带末尾斜杠的子目录和使用前缀头且无末尾斜杠的入口。部署后分别检查两个监听器的 Accepted 和 ResolvedRefs，确认带或不带末尾斜杠都返回正确的 base，伪造同名头不会改变它，CSS、JS 和状态请求均带前缀。不要用开门接口探测。
+
 ## 网页与登录
 
 访问根路径打开网页。Go 按需读取静态文件，编译时不内嵌网页。启动时优先使用可执行文件同级的 `web/` 目录，目录不存在时依次查找工作目录下的 `image/src/web/`、`src/web/` 和 `web/`。从仓库根目录、`image/` 或 `image/src/` 启动均可直接访问。单独部署二进制时，请将 [image/src/web/](../../image/src/web/) 整个目录复制到可执行文件旁，或由反向代理直接提供这些资源。文件缺失时相应页面返回 404，API 仍可独立使用。
 
 | 访问路径 | 文件 | 浏览器与反向代理的缓存时间 |
 | --- | --- | --- |
-| `/` | `index.html` | `no-cache`，复用前验证 |
+| `/` | `index.html` | 无前缀头时 `no-cache`，有前缀头时 `no-store` |
 | `/assets/login.css?v=1` | `login.css` | 7 天 |
 | `/assets/login.js?v=13` | `login.js` | 7 天 |
 
@@ -150,7 +199,7 @@ POST 的两个 ID 使用字符串以保留整数精度。开门请求体上限�
 
 ## 请求生命周期
 
-- `image/src/main.go` 解析启动参数，调用会话加载和服务构造函数，负责监听端口和优雅退出。启动成功时只记录服务名称和实际监听地址。
+- `image/src/main.go` 解析启动参数，调用会话加载和服务构造函数，负责监听端口和优雅退出。监听成功后先输出 `version=v0.0.3`，再按 IP 字符串排序去重，逐行输出 `listen IP:端口`，IPv6 地址使用方括号。[IPv6 链路本地地址](https://www.rfc-editor.org/rfc/rfc4007.html#section-11) 保留网卡名，例如 `[fe80::1%eth0]:8080`，避免不同链路上的同一地址被合并。地址取自进程所在网络命名空间的全部网卡，含回环地址。容器中通常显示 Pod 或容器地址。端口取自实际监听器，默认 8080。无法枚举地址时回退到监听器地址。仅在启动时采集一次，不改变通配监听行为。
 - `image/src/api.go` 配置 HTTP 服务，注册本地 API 路由，检查会话和网页请求来源、输入检查、并发控制、日志和响应。登录或退出成功后，按新会话更新门禁处理器。
 - `image/src/web.go` 定位外置网页目录，注册首页、样式、脚本和图标路由，设置静态资源缓存和内容安全策略。
 - `image/src/client.go` 负责上游签名、HTTP 请求及响应解析，管理短信验证、登录、会话文件读写、会话切换和门禁缓存。首次查询或开门按需获取门禁列表，成功后缓存 5 分钟，最长不超过本地会话到期时间。授权变化可能延迟反映到列表，最终授权由上游判断。缓存命中时开门只调用一次上游开门接口。未单独探测会话。只有上游业务成功且状态为数字 1 才返回成功，实际门状态仍需现场确认。
@@ -158,7 +207,7 @@ POST 的两个 ID 使用字符串以保留整数精度。开门请求体上限�
 
 ### 依赖与常驻内存
 
-服务只使用 Go 标准库。用 `CGO_ENABLED=0 go list -C image -deps ./src` 检查生产构建的依赖。手机号和验证码按长度及 ASCII 数字校验。上游提示按中英文关键词、分隔符和单词边界匹配，区分已失效和临期提醒。仅离线测试使用正则表达式。
+服务只使用 Go 标准库。用 `CGO_ENABLED=0 go list -C image -deps ./src` 检查生产构建的依赖。手机号和验证码按长度及 ASCII 数字校验。上游提示按中英文关键词、分隔符和单词边界匹配，区分已失效和临期提醒。网页入口使用预编译的正则表达式校验转发前缀。
 
 - 启动时只解析一次会话 JSON，复用查重时读取的字段，校验标识和过期时间的类型。登录实例的视图签名在绑定门禁处理器时计算，退出时清除。Cookie 的到期时间和签名仍逐次校验。
 - 状态、门禁列表、开门结果和错误响应使用固定结构编码，避免每次创建响应映射。上游请求直接写入协议要求的小写请求头。

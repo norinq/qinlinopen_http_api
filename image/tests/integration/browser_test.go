@@ -17,7 +17,7 @@ import (
 // TestDoorLabels 验证重名门禁可区分，点击后直接按原始编号发出一次模拟开门请求。
 func TestDoorLabels(t *testing.T) {
 	// 仅在浏览器内模拟门禁操作。
-	const fixture = `<script>
+	const fixture = `
 	const rows = [
 	  {communityId:"42", communityName:"小 区", doorControlId:"4", doorName:"南门（42 / 1）"},
 	  {communityId:"42", communityName:"小 区", doorControlId:"1", doorName:"南门"},
@@ -105,9 +105,8 @@ func TestDoorLabels(t *testing.T) {
 	  await run(list);
 	  if ($("doors").options.length || !$("open").disabled || opens.length !== 6) return;
 	  document.body.textContent = first + "|" + second;
-	}, 0), {once:true});
-	</script>`
-	dom := browserPage(t, fixture)
+	}, 0), {once:true});`
+	dom := browserPage(t, "/", fixture)
 	const want = "小 区 · 南门（42 / 1）（42 / 4）|小 区 · 南门（42 / 1）|小 区 · 南门（42 / 2）|小 区 · 北门|" +
 		"1. 小区 · 南门（42 / A 1）|2. 小区 · 南门（42 / A 1）"
 	if !strings.Contains(dom, want) {
@@ -117,7 +116,7 @@ func TestDoorLabels(t *testing.T) {
 
 // TestReadOnlyPage 验证只读页面隐藏登录和退出入口，保留开门功能，并能切回可写登录页面。
 func TestReadOnlyPage(t *testing.T) {
-	const fixture = `<script>
+	const fixture = `
 	let state = {readOnly:true,active:false,authorized:false};
 	// 模拟成功响应，让异步 json 方法返回当前测试状态或门禁数据。
 	const response = data => ({ok:true, headers:new Headers(), json:async () => data});
@@ -139,16 +138,15 @@ func TestReadOnlyPage(t *testing.T) {
 	  state = {readOnly:false,active:false,authorized:false};
 	  await run(status);
 	  if (!hidden("login")) document.body.textContent = "read-only checks passed";
-	}, 0));
-	</script>`
-	if dom := browserPage(t, fixture); !strings.Contains(dom, "<body>read-only checks passed</body>") {
+	}, 0));`
+	if dom := browserPage(t, "/", fixture); !strings.Contains(dom, "<body>read-only checks passed</body>") {
 		t.Fatalf("unexpected read-only page: %s", dom)
 	}
 }
 
 // TestSMSCountdown 模拟计时器在后台暂停，检查恢复后只更新重发按钮。
 func TestSMSCountdown(t *testing.T) {
-	const fixture = `<script>
+	const fixture = `
 	let now = 100000, tick;
 	// 固定时间并手动触发倒计时。
 	Date.now = () => now;
@@ -172,16 +170,15 @@ func TestSMSCountdown(t *testing.T) {
 	  if (!tick && !$("send").disabled && $("send").textContent === "获取验证码") {
 	    document.body.textContent = "countdown passed";
 	  }
-	}, 0));
-	</script>`
-	if dom := browserPage(t, fixture); !strings.Contains(dom, "<body>countdown passed</body>") {
+	}, 0));`
+	if dom := browserPage(t, "/", fixture); !strings.Contains(dom, "<body>countdown passed</body>") {
 		t.Fatalf("unexpected countdown: %s", dom)
 	}
 }
 
 // TestBrowserSession 让浏览器自行收发 Cookie，使用本地服务和模拟上游完成登录、查询门禁、模拟开门和退出。
 func TestBrowserSession(t *testing.T) {
-	const fixture = `<script>
+	const fixture = `
 	// 等待页面的异步操作结束，保留浏览器原生的 fetch 和 Cookie 行为。
 	async function ready() {
 	  while (busy) await new Promise(resolve => setTimeout(resolve, 10));
@@ -204,45 +201,48 @@ func TestBrowserSession(t *testing.T) {
 	  $("logout").click();
 	  await ready();
 	  if (!$("login").hidden && !(await api("status")).active) document.body.textContent = "session checks passed";
-	}, 0));
-	</script>`
-	for _, prefix := range []string{"", "/gate", "/home/entry"} {
-		t.Run("path"+prefix, func(t *testing.T) {
-			if dom := browserPageAt(t, fixture, prefix); !strings.Contains(dom, "<body>session checks passed</body>") {
+	}, 0));`
+	for _, entry := range []string{"/", "/home/entry/", "/home/gate_123"} {
+		t.Run("path"+entry, func(t *testing.T) {
+			if dom := browserPage(t, entry, fixture); !strings.Contains(dom, "<body>session checks passed</body>") {
 				t.Fatalf("unexpected session page: %s", dom)
 			}
 		})
 	}
 }
 
-// browserPage 在本地提供注入测试脚本的静态页面，用无头浏览器执行后返回页面 DOM。
-func browserPage(t *testing.T, fixture string) string {
-	t.Helper()
-	return browserPageAt(t, fixture, "")
-}
-
-// browserPageAt 模拟代理只剥离入口前缀，不重写 Cookie 或网页内容。
-func browserPageAt(t *testing.T, fixture, prefix string) string {
+// browserPage 模拟代理剥离目录，无末尾斜杠时传递前缀。测试脚本与网页共用 CSP。
+func browserPage(t *testing.T, entry, fixture string) string {
 	t.Helper()
 	changeWebWorkingDir(t, "../..")
-	// 每个浏览器测试独立保存会话，将所有上游调用交给模拟传输层。
 	h := NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{DeviceID: "device"},
 		loginTransport{&fake{t: t, response: `{"code":0,"data":{"openDoorState":1}}`}})
-	page := strings.Replace(call(h, "GET", "/", "").Body.String(), "</body>", fixture+"</body>", 1)
-	mux := http.NewServeMux()
-	mux.Handle("/assets/", h)
-	mux.Handle("/api/", h)
-	// 仅在测试入口注入模拟脚本，静态资源仍由原网页处理器提供。
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		io.WriteString(w, page)
-	})
-	server := httptest.NewServer(http.StripPrefix(prefix, mux))
+	prefix := strings.TrimSuffix(entry, "/")
+	proxy := http.StripPrefix(prefix, h)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if entry == prefix {
+			r.Header.Set("X-Forwarded-Prefix", prefix)
+		}
+		switch r.URL.Path {
+		case entry:
+			r.URL.Path = "/"
+			index := httptest.NewRecorder()
+			h.ServeHTTP(index, r)
+			w.Header().Set("Content-Type", index.Header().Get("Content-Type"))
+			w.Header().Set("Content-Security-Policy", index.Header().Get("Content-Security-Policy"))
+			io.WriteString(w, strings.Replace(index.Body.String(), "</body>", `<script src="assets/check.js"></script></body>`, 1))
+		case prefix + "/assets/check.js":
+			w.Header().Set("Content-Type", "text/javascript")
+			io.WriteString(w, `if (getComputedStyle(document.body).display !== "grid") throw Error("missing CSS");`+fixture)
+		default:
+			proxy.ServeHTTP(w, r)
+		}
+	}))
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "google-chrome", "--headless", "--disable-background-networking",
-		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=1000", "--dump-dom", server.URL+prefix+"/")
+		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=1000", "--dump-dom", server.URL+entry)
 	dom, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
