@@ -80,7 +80,7 @@ func TestDoorLabels(t *testing.T) {
 	  // 恢复时短暂断网，重试仍应选中北门，不能悄悄切回第一扇门。
 	  offline = true;
 	  await run(status);
-	  if ($("retry").hidden || !$("open").disabled) return;
+	  if ($("retry").hidden || !$("open").disabled || !$("message").textContent.includes("网络连接")) return;
 	  offline = false;
 	  $("retry").click();
 	  await new Promise(resolve => setTimeout(resolve, 0));
@@ -120,11 +120,15 @@ func TestSessionSaveErrorPage(t *testing.T) {
 	const fixture = `
 	let active = false;
 	const response = data => ({ok:!data.error, json:async () => data});
+	let proxyBody;
 	// 模拟登录和退出真正保存时才失败。
 	window.fetch = async path => {
 	  if (path === "api/status") return response({active, authorized:active});
 	  if (path === "api/doors") return response({doors:[{communityId:"1",doorControlId:"2"}]});
-	  if (path === "api/login" || path === "api/logout") return response({error:"save_failed"});
+	  if (path === "api/login" || path === "api/logout") {
+	    if (proxyBody !== undefined) return new Response(proxyBody, {status:500});
+	    return response({error:"save_failed"});
+	  }
 	  throw new Error("Unexpected request");
 	};
 	window.addEventListener("pageshow", () => setTimeout(async () => {
@@ -135,6 +139,14 @@ func TestSessionSaveErrorPage(t *testing.T) {
 	  await new Promise(resolve => setTimeout(resolve, 0));
 	  if ($("login").hidden || $("code").value || $("phone").value !== "13000000000" ||
 	      !$("message").textContent.includes("session.json") || !$("message").textContent.includes("重新获取验证码")) return;
+	  for (proxyBody of ["<html>Server Error</html>", "", "{}", JSON.stringify({error:"Internal Server Error"})]) {
+	    $("code").value = "012345";
+	    $("login").requestSubmit();
+	    await new Promise(resolve => setTimeout(resolve, 0));
+	    if ($("code").value || !$("message").textContent.includes("HTTP 500") ||
+	        !$("message").textContent.includes("写入权限")) return;
+	  }
+	  proxyBody = undefined;
 	  active = true;
 	  await run(status);
 	  if ($("panel").hidden || $("logout").hidden || $("open").disabled) return;

@@ -6,7 +6,8 @@ RUN go vet ./src
 ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
-RUN mkdir -p /runtime/tmp && chmod 1777 /runtime/tmp \
+RUN install -d -o 1000 -g 1000 -m 0755 /runtime/config \
+    && mkdir -p /runtime/tmp && chmod 1777 /runtime/tmp \
     && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" GOARM="${TARGETVARIANT#v}" \
        go build -trimpath -ldflags="-s -w -X main.defaultHTTPPort=80" -o /runtime/qinlin ./src
 
@@ -18,4 +19,4 @@ WORKDIR /app
 ENV HTTP_PORT=80
 EXPOSE 80
 USER 1000:1000
-ENTRYPOINT ["/qinlin"]
+ENTRYPOINT ["/qinlin", "-config", "/config"]

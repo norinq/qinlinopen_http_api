@@ -112,7 +112,7 @@ func TestStaticAssets(t *testing.T) {
 	for _, tc := range []struct{ path, content, contentType, policy string }{
 		{"/", "手机号码", "text/html; charset=utf-8", "no-cache"},
 		{"/assets/login.css?v=1", "box-sizing", "text/css; charset=utf-8", "public, max-age=604800"},
-		{"/assets/login.js?v=18", `fetch("api/"`, "text/javascript; charset=utf-8", "public, max-age=604800"},
+		{"/assets/login.js?v=19", `fetch("api/"`, "text/javascript; charset=utf-8", "public, max-age=604800"},
 	} {
 		req := httptest.NewRequest("GET", tc.path, nil)
 		req.Header.Set("Accept-Encoding", "gzip, br")

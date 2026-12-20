@@ -30,7 +30,7 @@ jobs:
             exit 1
           fi
       - run: go vet ./...
-      - run: go test -race -shuffle=on -count=1 ./tests/...
+      - run: go test -race -tags browser -shuffle=on -count=1 ./tests/...
   image:
     runs-on: ubuntu-latest
     steps:
@@ -64,12 +64,13 @@ jobs:
       - name: Check container startup with an expired test session
         run: |
           docker image inspect qinlin:ci --format '{{json .Config.Env}}' | jq -e 'index("HTTP_PORT=80") != null'
+          test "$(docker image inspect qinlin:ci --format '{{.Config.WorkingDir}}')" = /app
           session="$RUNNER_TEMP/session.json"
           printf '%s\n' '{"deviceId":"test","sessionId":"test","expireTime_ms":1}' > "$session"
           chmod 644 "$session"
           docker run -d --name qinlin-ci --read-only --env HTTP_PORT= \
             -p 127.0.0.1::80 \
-            --mount "type=bind,src=$session,dst=/app/session.json,readonly" qinlin:ci
+            --mount "type=bind,src=$session,dst=/config/session.json,readonly" qinlin:ci
           trap 'docker logs qinlin-ci; docker stop -t 30 qinlin-ci' EXIT
           base="http://$(docker port qinlin-ci 80/tcp)"
           curl -fsS --retry 5 --retry-connrefused --max-time 5 -o /dev/null "$base/"

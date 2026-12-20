@@ -1,6 +1,7 @@
 services:
   qinlin:
     image: ghcr.io/norinq/qinlinopen_http_api:latest
+    entrypoint: ["/qinlin", "-config", "/config"]
     user: "${QINLIN_UID:-1000}:${QINLIN_GID:-1000}"
     environment:
       HTTP_PORT: "${HTTP_PORT:-80}"
@@ -9,7 +10,7 @@ services:
     volumes:
       - type: bind
         source: ../session.json
-        target: /app/session.json
+        target: /config/session.json
         read_only: true
         bind:
           create_host_path: false

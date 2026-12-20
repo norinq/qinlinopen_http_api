@@ -65,6 +65,8 @@ func logListen(addr net.Addr) {
 // main 读取本地会话，启动 HTTP 服务并等待退出信号。
 func main() {
 	log.SetOutput(os.Stdout)
+	// 本地未指定 -config 时使用进程工作目录。镜像入口传入 -config /config，
+	// docker-compose-web.yml 将宿主机项目下的 config/ 挂载到 /config。
 	configDir := flag.String("config", ".", "存放 session.json 的目录")
 	flag.Parse()
 	port := env("HTTP_PORT", defaultHTTPPort)

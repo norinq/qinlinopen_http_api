@@ -70,7 +70,7 @@ func call(h http.Handler, method, path, body string) *httptest.ResponseRecorder 
 
 // TestOpen 验证输入校验、门禁归属和列表缓存，确保大整数编号能原样用于开门。
 func TestOpen(t *testing.T) {
-	f := &fake{t: t, response: `{"success":true,"data":"{\"openDoorState\":1}"}`}
+	f := &fake{t: t, response: `{"success":true,"data":"{\"openDoorState\":1,\"communityId\":\"42\",\"doorControlId\":9007199254740993}"}`}
 	h := handler(f)
 	if call(h, "PUT", "/api/open", "").Code != 405 {
 		t.Fatal("invalid request accepted")

@@ -110,7 +110,8 @@ func loginError(msg string) bool {
 			if i > 0 && strings.ContainsRune(asciiAlnum, rune(msg[i-1])) {
 				continue
 			}
-			if skipWord(s, "NOT LOGGED") != s {
+			if rest := skipWord(s, "NOT LOGGED IN"); rest != s &&
+				(rest == "" || !strings.ContainsRune(asciiAlnum+"_", rune(rest[0]))) {
 				return true
 			}
 			if rest := skipWord(s, "SESSION"); rest != s && englishExpiry(rest) {
@@ -368,11 +369,13 @@ func (s Session) save(path string) error {
 
 // updateSessionFile 首次保存时独占创建文件。已有文件原地更新，写回失败时尽量恢复原内容。
 func updateSessionFile(path string, src io.Reader, size int64) error {
+	// 已有文件需同时可读、可写，以便先备份旧内容，再原地写回。
 	f, info, err := openSessionFile(path, os.O_RDWR)
 	if err != nil {
 		return err
 	}
 	if f == nil {
+		// 首次创建需要运行用户对所在目录有写入和执行权限，0600 仅设置新文件的权限。
 		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return err
@@ -425,6 +428,7 @@ func LoadSession(dir string) (string, Session, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", Session{}, err
 	}
+	// 启动读取和登录、退出保存共用此路径。例如 -config /data 对应 /data/session.json。
 	path := filepath.Join(dir, "session.json")
 	s, err := ReadSession(path)
 	return path, s, err
@@ -877,7 +881,7 @@ func (c *client) doors(ctx context.Context) ([]Door, error) {
 	return doors, nil
 }
 
-// open 提交一次网络开门指令。仅在业务成功且 openDoorState 为数字 1 时返回成功。
+// open 提交一次网络开门指令。上游可省略目标编号，返回时必须与请求一致。
 func (c *client) open(ctx context.Context, id, door string) error {
 	data, err := c.post(ctx, "open/doorcontrol/v2/open", map[string]any{"appChannel": 1, "communityId": id, "doorControlId": door})
 	if err == expired {
@@ -886,6 +890,12 @@ func (c *client) open(ctx context.Context, id, door string) error {
 	}
 	m, _ := data.(map[string]any)
 	if err != nil || m["openDoorState"] != json.Number("1") {
+		return uncertain
+	}
+	if _, present := m["communityId"]; present && field(m, "communityId") != id {
+		return uncertain
+	}
+	if _, present := m["doorControlId"]; present && field(m, "doorControlId") != door {
 		return uncertain
 	}
 	return nil

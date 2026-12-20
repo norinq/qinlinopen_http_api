@@ -797,7 +797,11 @@ func TestSMSResponse(t *testing.T) {
 		if len(cookies) != 0 || (tc.want == 200 && strings.TrimSpace(w.Body.String()) != "true") {
 			t.Error("unexpected SMS response or cookie")
 		}
-		if !strings.Contains(logs.String(), "path=/api/sms") || !strings.Contains(logs.String(), "error="+tc.reason) ||
+		errorOK := strings.Contains(logs.String(), " error="+tc.reason)
+		if tc.reason == "-" {
+			errorOK = !strings.Contains(logs.String(), " error=")
+		}
+		if !strings.Contains(logs.String(), "path=/api/sms") || !errorOK ||
 			strings.Contains(logs.String()+w.Body.String(), "13000000000") {
 			t.Errorf("upstream %d, expected %s: status %d, logs %q", tc.status, tc.reason, w.Code, logs.String())
 		}

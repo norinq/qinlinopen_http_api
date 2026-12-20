@@ -10,7 +10,10 @@ const errors = {
   wait: "发送过于频繁，请稍后再试。",
   invalid_code: "请输入 4 至 8 位数字验证码。",
   login_failed: "登录失败，请核对验证码或稍后再试。",
-  save_failed: "无法保存 session.json，请检查服务日志。",
+  save_failed: "无法保存 session.json，请检查文件和所在目录的写入权限，并查看服务日志。",
+  session_server_error: "服务器返回 HTTP 500，请查看服务日志并检查 session.json 和所在目录的写入权限。",
+  network_error: "请求失败，请检查网络连接。",
+  invalid_response: "服务器响应异常，请查看服务日志。",
   upstream_error: "亲邻服务暂时不可用，请稍后重试。",
   open_in_progress: "已有开门请求正在处理。",
   door_not_found: "门禁已变更，请刷新列表。",
@@ -29,9 +32,17 @@ async function api(path, body) {
     method: body ? "POST" : "GET", cache: "no-store", redirect: "error",
     headers: body ? {"Content-Type":"application/json"} : {},
     body: JSON.stringify(body)
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error);
+  }).catch(() => { throw new Error("network_error"); });
+  // 反向代理可能用 HTML 或空正文替换错误响应，此时仍可按 HTTP 状态提示。
+  const data = await res.json().catch(() => undefined);
+  if (!res.ok) {
+    const code = data?.error;
+    if (typeof code === "string" && (Object.hasOwn(errors, code) ||
+        ["session_expired","unauthorized","already_active"].includes(code))) throw new Error(code);
+    if (res.status === 500 && (path === "login" || path === "logout")) throw new Error("session_server_error");
+    throw new Error("invalid_response");
+  }
+  if (data === undefined) throw new Error("invalid_response");
   if (["sms","login","logout"].includes(path) && data !== true) throw new Error("upstream_error");
   if (path === "status" && typeof data?.active !== "boolean") throw new Error("upstream_error");
   return data;
@@ -126,6 +137,9 @@ async function run(task) {
     if (e.message === "session_expired") {
       signin();
       message("登录已过期，请重新登录。",true);
+    } else if (e.message === "session_server_error") {
+      if (!$("login").hidden) $("code").value = "";
+      message(errors.session_server_error + ($("login").hidden ? "请刷新页面确认登录状态。" : "修复后请重新获取验证码。"),true);
     } else if (e.message === "save_failed") {
       if (!$("login").hidden) $("code").value = "";
       message(errors.save_failed + ($("login").hidden ? "当前仍处于登录状态。" : "修复后请重新获取验证码。"),true);
@@ -135,7 +149,7 @@ async function run(task) {
       $("retry").hidden = false;
     } else {
       $("retry").hidden = !$("login").hidden || !$("panel").hidden;
-      message(errors[e.message] || "请求失败，请检查网络连接。",true);
+      message(errors[e.message] || errors.invalid_response,true);
     }
   } finally {
     busy = false;

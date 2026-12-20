@@ -60,13 +60,17 @@ func TestNoRetry(t *testing.T) {
 		`{"success":true,"code":401,"data":{"openDoorState":1}}`:                        "session_expired",
 		`{"success":true,"message":"error","msg":"会话已失效","data":{"openDoorState":1}}`:   "session_expired",
 
-		`{"success":true,"code":500,"data":{"openDoorState":1}}`:        "open_unconfirmed",
-		`{"success":false,"code":200,"data":{"openDoorState":1}}`:       "open_unconfirmed",
-		`{"code":0,"data":{"openDoorState":0}}`:                         "open_unconfirmed",
-		`{"code":0,"data":{"openDoorState":true}}`:                      "open_unconfirmed",
-		`{"code":500,"code":0,"data":{"openDoorState":1}}`:              "open_unconfirmed",
-		`{"code":0,"data":{"openDoorState":0,"openDoorState":1}}`:       "open_unconfirmed",
-		`{"code":0,"data":"{\"openDoorState\":0,\"openDoorState\":1}"}`: "open_unconfirmed",
+		`{"success":true,"code":500,"data":{"openDoorState":1}}`:                   "open_unconfirmed",
+		`{"success":false,"code":200,"data":{"openDoorState":1}}`:                  "open_unconfirmed",
+		`{"code":0,"data":{"openDoorState":1,"communityId":43}}`:                   "open_unconfirmed",
+		`{"code":0,"data":{"openDoorState":1,"doorControlId":"9007199254740992"}}`: "open_unconfirmed",
+		`{"code":0,"data":{"openDoorState":1,"communityId":null}}`:                 "open_unconfirmed",
+		`{"code":0,"data":{"openDoorState":1,"doorControlId":false}}`:              "open_unconfirmed",
+		`{"code":0,"data":{"openDoorState":0}}`:                                    "open_unconfirmed",
+		`{"code":0,"data":{"openDoorState":true}}`:                                 "open_unconfirmed",
+		`{"code":500,"code":0,"data":{"openDoorState":1}}`:                         "open_unconfirmed",
+		`{"code":0,"data":{"openDoorState":0,"openDoorState":1}}`:                  "open_unconfirmed",
+		`{"code":0,"data":"{\"openDoorState\":0,\"openDoorState\":1}"}`:            "open_unconfirmed",
 		"broken": "open_unconfirmed",
 	} {
 		f := &fake{t: t, response: body}
@@ -150,6 +154,8 @@ func TestLogRedaction(t *testing.T) {
 	var buf strings.Builder
 	defer log.SetOutput(log.Writer())
 	log.SetOutput(&buf)
+	hOK := offline(func(*http.Request) (*http.Response, error) { return response(`[]`) })
+	call(hOK, "GET", "/api/doors", "")
 	// 返回无效的列表数据，触发可预测的上游错误日志。
 	h := offline(func(r *http.Request) (*http.Response, error) { return response(`null`) })
 	call(h, "GET", "/api/doors?token=private-query", "")
@@ -167,12 +173,17 @@ func TestLogRedaction(t *testing.T) {
 	web = NewWeb(filepath.Join(t.TempDir(), "session.json"), Session{DeviceID: auth.deviceID}, auth)
 	call(web, "POST", "/api/login", loginBody)
 	call(web, "POST", "/api/logout", "{}")
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(line, " status=200 ") && strings.Contains(line, " error=") {
+			t.Fatal("unexpected error field in success log")
+		}
+	}
 	for _, s := range []string{"private", "13000000000", "012345", "sessionId", "app:test+", auth.deviceID, "sign="} {
 		if strings.Contains(buf.String(), s) {
 			t.Fatal("sensitive log field")
 		}
 	}
-	for _, s := range []string{"GET", "path=/api/doors", "path=/api/open status=502", "duration=", "cache=miss", "error=upstream_error",
+	for _, s := range []string{"GET", "path=/api/doors status=200", "path=/api/open status=502", "duration=", "cache=miss", "error=upstream_error",
 		"error=invalid_door", "path=/api/login status=200", "device_changed=true", "path=/api/logout status=200",
 		"path=/api/login status=400", "error=invalid_code", "path=/api/login status=502", "error=login_failed", "path=/api/logout status=401", "error=unauthorized"} {
 		if !strings.Contains(buf.String(), s) {
@@ -190,7 +201,7 @@ func TestExpiryWarnings(t *testing.T) {
 		"登录态即将过期，请重新登录", "会话即将过期，请及时重新登录", "登录凭证即将到期，请重新登录", "session ID is not expired",
 		"登录令牌即将失效，请重新登录", "登录授权未过期", "session token has not expired", "session token will expire soon",
 		"session invalidation", "session_id_expired_at", "sessionexpired", "session isinvalid",
-		"possession expired", "登录到期时间已更新", "登录过期时间已更新", "会话超时时间为半小时",
+		"Activity not logged", "Activity not logged internally", "possession expired", "登录到期时间已更新", "登录过期时间已更新", "会话超时时间为半小时",
 		"快要一二三四五六七八九十甲乙到期，请重新登陆", "还没过期，请重新登录",
 	} {
 		f := &fake{t: t, response: `{"code":0,"message":"` + msg + `","data":{"openDoorState":1}}`}

@@ -54,6 +54,13 @@ type requestLog struct {
 	cache, reason string
 }
 
+func (w *requestLog) errorField() string {
+	if w.reason == "-" {
+		return ""
+	}
+	return " error=" + w.reason
+}
+
 // WriteHeader 记录请求日志所需的状态码，并将其传递给底层响应。
 func (w *requestLog) WriteHeader(status int) {
 	w.status = status
@@ -79,7 +86,7 @@ func newAPI(c *client) http.Handler {
 		logPath := r.URL.Path
 		// 请求结束时记录最终状态，包括未登录等提前返回的情况。
 		defer func() {
-			log.Printf("method=%q path=%s status=%d duration=%s cache=%s error=%s", r.Method, logPath, record.status, time.Since(start), record.cache, record.reason)
+			log.Printf("method=%q path=%s status=%d duration=%s cache=%s%s", r.Method, logPath, record.status, time.Since(start), record.cache, record.errorField())
 		}()
 		w.Header().Set("Cache-Control", "no-store")
 		// 先核对方法，避免 GET 路由自动匹配 HEAD，且探测结果不依赖登录状态。
@@ -261,7 +268,7 @@ func (b *apiServer) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		w = authLog
 		// 登录成功时只附加设备标识是否变化，不记录标识、凭据或请求正文。
 		defer func() {
-			log.Printf("method=%q path=%s status=%d duration=%s error=%s%s", r.Method, path, authLog.status, time.Since(start), authLog.reason, loginInfo)
+			log.Printf("method=%q path=%s status=%d duration=%s%s%s", r.Method, path, authLog.status, time.Since(start), authLog.errorField(), loginInfo)
 		}()
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -354,6 +361,7 @@ func (b *apiServer) sessionAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	defer b.mu.Unlock()
 	previousDevice := b.sessions.current.session.DeviceID
+	// 先保存 session.json，再切换内存会话。打开或创建文件被拒绝时，日志的 cause 保留系统错误。
 	if err := b.sessions.replace(s); err != nil {
 		authLog.reason = "save_failed file=session.json cause=" + strconv.Quote(err.Error())
 		apiError(w, 500, "save_failed")
