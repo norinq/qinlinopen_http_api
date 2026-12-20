@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +11,48 @@ import (
 	"testing"
 )
 
-// TestSessionBindMounts 验证读写挂载整个目录时可以申请短信，单独挂载会话文件时须在本地拒绝申请。
+// TestSessionAccessOnDemand 检查启动、状态查询和申请短信都不会以写方式打开会话。
+func TestSessionAccessOnDemand(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.json")
+	if err := os.WriteFile(path, []byte(`{"deviceId":"device"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := syscall.InotifyInit1(syscall.IN_NONBLOCK | syscall.IN_CLOEXEC)
+	if err != nil {
+		t.Skipf("inotify unavailable: %v", err)
+	}
+	defer syscall.Close(fd)
+	if _, err := syscall.InotifyAddWatch(fd, path, syscall.IN_CLOSE_WRITE); err != nil {
+		t.Fatal(err)
+	}
+	_, s, err := LoadSession(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	h := NewWeb(path, s, loginTransport{&fake{t: t}})
+	if w := webRequest(h, ctx, "status", "", nil, ""); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	sms := webRequest(h, ctx, "sms", smsBody, nil, "")
+	if sms.Code != 200 || len(sms.Result().Cookies()) != 1 {
+		t.Fatal(sms.Body)
+	}
+	var event [syscall.SizeofInotifyEvent]byte
+	if n, err := syscall.Read(fd, event[:]); err != syscall.EAGAIN {
+		t.Fatalf("unexpected write access before saving: n=%d err=%v", n, err)
+	}
+	// 用实际保存验证监听有效，避免没有捕获任何事件时误判为通过。
+	if w := webRequest(h, ctx, "login", loginBody, sms.Result().Cookies()[0], ""); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	if n, err := syscall.Read(fd, event[:]); err != nil || n != len(event) {
+		t.Fatalf("missing write event after login: n=%d err=%v", n, err)
+	}
+}
+
+// TestSessionBindMounts 验证读写目录、单独挂载的可写文件，以及重新挂载为只读的文件。
 func TestSessionBindMounts(t *testing.T) {
 	// Keep the mounts in a child namespace. They disappear before the parent
 	// cleans up the temporary directory, including when an assertion fails.
@@ -46,7 +86,8 @@ func TestSessionBindMounts(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"deviceId":"test"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.Background()
+	// 用户命名空间中重新挂载时必须保留受限标志。
+	const readOnlyMount = syscall.MS_REMOUNT | syscall.MS_BIND | syscall.MS_RDONLY | syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC
 	for _, target := range []string{dir, path} {
 		if err := syscall.Mount(target, target, "", syscall.MS_BIND, ""); err != nil {
 			if err == syscall.EPERM || err == syscall.EACCES {
@@ -54,24 +95,16 @@ func TestSessionBindMounts(t *testing.T) {
 			}
 			t.Fatal(err)
 		}
-		s, err := ReadSession(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		calls := 0
-		// 统计模拟网关调用，确认只读模式不会发出短信请求。
-		h := NewWeb(path, s, transportFunc(func(*http.Request) (*http.Response, error) {
-			calls++
-			return response("null")
-		}))
-		status := webRequest(h, ctx, "status", "", nil, "")
-		sms := webRequest(h, ctx, "sms", smsBody, nil, "")
-		if target == dir {
-			if !strings.Contains(status.Body.String(), `"readOnly":false`) || sms.Code != 200 || calls != 1 {
-				t.Errorf("directory mount: %s sms=%d calls=%d", status.Body, sms.Code, calls)
+		if target == path {
+			// 将父目录重新挂载为只读，保留单文件的读写挂载。
+			if err := syscall.Mount("", dir, "", readOnlyMount, ""); err != nil {
+				t.Fatal(err)
 			}
-		} else if !strings.Contains(status.Body.String(), `"readOnly":true`) || sms.Code != 403 || calls != 0 {
-			t.Errorf("file mount: %s sms=%d calls=%d", status.Body, sms.Code, calls)
 		}
+		checkWritableSession(t, path)
 	}
+	if err := syscall.Mount("", path, "", readOnlyMount, ""); err != nil {
+		t.Fatal(err)
+	}
+	checkReadOnlyLogin(t, path, syscall.EROFS.Error())
 }

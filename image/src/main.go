@@ -17,6 +17,9 @@ import (
 
 const version = "v0.0.3"
 
+// Dockerfile 通过链接参数把镜像内的默认端口设为 80。
+var defaultHTTPPort = "8080"
+
 // logListen 在通配监听成功后列出当前网络命名空间的地址，端口取自实际监听器。
 func logListen(addr net.Addr) {
 	log.Printf("version=%s", version)
@@ -64,16 +67,13 @@ func main() {
 	log.SetOutput(os.Stdout)
 	configDir := flag.String("config", ".", "存放 session.json 的目录")
 	flag.Parse()
-	port := os.Getenv("HTTP_PORT")
-	if port == "" {
-		port = "8080"
-	}
+	port := env("HTTP_PORT", defaultHTTPPort)
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 		log.Fatal("HTTP_PORT 必须是 0 到 65535 之间的整数")
 	}
 	sessionPath, session, err := LoadSession(*configDir)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("读取 session.json 失败，%v", err)
 	}
 	addr := ":" + port
 	srv := NewHTTPServer(addr, sessionPath, session)

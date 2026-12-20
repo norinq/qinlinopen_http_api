@@ -311,7 +311,7 @@ func TestWebSessionErrors(t *testing.T) {
 		t.Fatal("expired session accepted")
 	}
 	s.Expiry = nil
-	// Simulate losing write access after the startup check.
+	// 模拟服务运行中配置目录被移除。
 	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -330,15 +330,6 @@ func TestWebSessionErrors(t *testing.T) {
 		t.Fatal("failed save changed session")
 	}
 	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("original"), 0400); err != nil {
-		t.Fatal(err)
-	}
-	if logout() != 500 {
-		t.Fatal("replaced session made read-only after startup")
-	}
-	if err := os.Chmod(path, 0600); err != nil {
 		t.Fatal(err)
 	}
 	oversized := strings.Repeat("x", 1<<20+1)
@@ -539,15 +530,188 @@ func webRequest(h http.Handler, ctx context.Context, route, body string, cookie 
 const smsBody = `{"phone":"13000000000"}`
 const loginBody = `{"phone":"13000000000","code":"012345"}`
 
-// TestReadOnlySession 验证只读会话可查询和开门，但禁止退出、申请短信和提交验证码。
+// checkWritableSession 验证短信登录、重启和退出都能原地更新文件，包括清除较长的旧内容。
+func checkWritableSession(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := ReadSession(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	transport := loginTransport{&fake{t: t}}
+	h := NewWeb(path, s, transport)
+	if state := webRequest(h, ctx, "status", "", nil, ""); !strings.Contains(state.Body.String(), `"readOnly":false`) {
+		t.Fatalf("writable file marked read-only: %s", state.Body)
+	}
+	sms := webRequest(h, ctx, "sms", smsBody, nil, "")
+	if sms.Code != 200 || len(sms.Result().Cookies()) != 1 {
+		t.Fatalf("sms: %d %s", sms.Code, sms.Body)
+	}
+	login := webRequest(h, ctx, "login", loginBody, sms.Result().Cookies()[0], "")
+	saved, err := ReadSession(path)
+	if login.Code != 200 || err != nil || saved.ID != "app:test+" || saved.DeviceID != s.DeviceID || saved.WebID == "" {
+		t.Fatalf("login: %d %s, read: %v", login.Code, login.Body, err)
+	}
+	h = NewWeb(path, saved, transport)
+	state := webRequest(h, ctx, "status", "", nil, "")
+	if len(state.Result().Cookies()) != 1 {
+		t.Fatal("could not restore session")
+	}
+	logout := webRequest(h, ctx, "logout", "{}", state.Result().Cookies()[0], state.Header().Get(viewHeader))
+	saved, err = ReadSession(path)
+	if logout.Code != 200 || err != nil || saved != (Session{DeviceID: s.DeviceID}) {
+		t.Fatalf("logout: %d %s, read: %v", logout.Code, logout.Body, err)
+	}
+	if after, err := os.Stat(path); err != nil || !os.SameFile(info, after) || info.Mode() != after.Mode() {
+		t.Fatal("session file replaced or permissions changed")
+	}
+}
+
+// TestSessionTempDir 检查临时目录只影响保存，失败应保留原会话。
+func TestSessionTempDir(t *testing.T) {
+	dir, tmp := t.TempDir(), t.TempDir()
+	path := filepath.Join(dir, "session.json")
+	const original = `{"deviceId":"device","sessionId":"original"}`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", filepath.Join(tmp, "missing"))
+	if _, loaded, err := LoadSession(dir); err != nil || loaded.ID != "original" {
+		t.Fatalf("temporary directory affected session load: %v", err)
+	}
+	s := Session{DeviceID: "device"}
+	if err := s.save(path); err == nil {
+		t.Fatal("save ignored unavailable TMPDIR")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != original {
+		t.Fatal("temporary file failure changed session")
+	}
+	t.Setenv("TMPDIR", tmp)
+	if err := s.save(path); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
+		t.Fatal("temporary session file left behind")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "session.json" {
+		t.Fatal("unexpected files in configuration directory")
+	}
+}
+
+// TestSessionWriteFailure 模拟暂存数据读取中断，检查首次保存的清理和已有文件的回滚。
+func TestSessionWriteFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.json")
+	const partial = "incomplete"
+	if _, s, err := LoadSession(filepath.Dir(path)); err != nil || s.DeviceID == "" {
+		t.Fatalf("missing session did not generate device ID: %v", err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatal("startup created a session file")
+	}
+	if err := updateSessionFile(path, strings.NewReader(partial), int64(len(partial)+1)); err == nil {
+		t.Fatal("short first write succeeded")
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatal("partial session file left behind")
+	}
+	const original = `{"deviceId":"original"}`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	broken := io.MultiReader(strings.NewReader(strings.Repeat(partial, 4)), iotest.ErrReader(io.ErrUnexpectedEOF))
+	if err := updateSessionFile(path, broken, 100); err == nil {
+		t.Fatal("interrupted update succeeded")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != original {
+		t.Fatal("failed update did not restore original session")
+	}
+}
+
+// TestRestoreSessionFile 验证关闭失败后的恢复只作用于原文件，不能覆盖替换后的路径。
+func TestRestoreSessionFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.json")
+	const original = `{"deviceId":"original"}`
+	if err := os.WriteFile(path, []byte(`{"deviceId":"new","sessionId":"new"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreSessionFile(path, info, []byte(original)); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != original {
+		t.Fatal("restore did not remove the new session")
+	}
+	if err := os.Rename(path, filepath.Join(dir, "previous")); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreSessionFile(path, info, []byte(original)); !os.IsNotExist(err) {
+		t.Fatalf("missing session recreated: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreSessionFile(path, info, []byte(original)); err == nil {
+		t.Fatal("restore accepted replacement file")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "replacement" {
+		t.Fatal("restore changed replacement file")
+	}
+}
+
+// checkReadOnlyLogin 验证只读文件不拦截短信和验证，实际保存失败时不切换会话。
+func checkReadOnlyLogin(t *testing.T, path, cause string) {
+	t.Helper()
+	s, err := ReadSession(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	h := NewWeb(path, s, loginTransport{&fake{t: t}})
+	state := webRequest(h, ctx, "status", "", nil, "")
+	if state.Code != 200 || !strings.Contains(state.Body.String(), `"readOnly":false`) {
+		t.Fatalf("unexpected status: %s", state.Body)
+	}
+	sms := webRequest(h, ctx, "sms", smsBody, nil, "")
+	if sms.Code != 200 || len(sms.Result().Cookies()) != 1 {
+		t.Fatalf("sms: %d %s", sms.Code, sms.Body)
+	}
+	var logs strings.Builder
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	login := webRequest(h, ctx, "login", loginBody, sms.Result().Cookies()[0], "")
+	if login.Code != 500 || strings.TrimSpace(login.Body.String()) != `{"error":"save_failed"}` || len(login.Result().Cookies()) != 0 {
+		t.Fatalf("login: %d %s", login.Code, login.Body)
+	}
+	if !strings.Contains(logs.String(), "session.json") || !strings.Contains(logs.String(), "error=save_failed") ||
+		!strings.Contains(logs.String(), cause) {
+		t.Fatalf("missing save failure details: %s", logs.String())
+	}
+	for _, secret := range []string{"13000000000", "012345", "app:test+", sms.Result().Cookies()[0].Value} {
+		if strings.Contains(logs.String(), secret) {
+			t.Fatal("save failure logged credentials")
+		}
+	}
+	if after := webRequest(h, ctx, "status", "", nil, ""); after.Body.String() != state.Body.String() {
+		t.Fatal("failed login changed active session")
+	}
+}
+
+// TestReadOnlySession 验证只读目录不影响可写文件，写入失败后恢复权限即可重试。
 func TestReadOnlySession(t *testing.T) {
 	ctx := context.Background()
 	for _, target := range []string{"directory", "file"} {
-		// 分别将目录或已有会话文件设为只读，验证两种部署执行相同的访问限制。
 		t.Run(target, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "session.json")
-			const original = `{"sessionId":"app:test+","deviceId":"device"}`
+			const original = `{"sessionId":"app:test+","deviceId":"device","expireTime_ms":1}`
 			if err := os.WriteFile(path, []byte(original), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -556,14 +720,30 @@ func TestReadOnlySession(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer os.Chmod(dir, 0700)
-			} else if err := os.Chmod(path, 0400); err != nil {
+				checkWritableSession(t, path)
+				return
+			}
+			if err := os.Chmod(path, 0400); err != nil {
 				t.Fatal(err)
 			}
+			// 特权进程可能仍能写入，服务应遵循实际文件操作的结果。
+			probe, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err == nil {
+				probe.Close()
+				checkWritableSession(t, path)
+				return
+			}
+			openErr, ok := err.(*os.PathError)
+			if !ok || !os.IsPermission(err) {
+				t.Fatal(err)
+			}
+			checkReadOnlyLogin(t, path, openErr.Err.Error())
 			s, err := ReadSession(path)
 			if err != nil {
 				t.Fatal(err)
 			}
 
+			s.Expiry = nil
 			f := &fake{t: t, response: `{"code":0,"data":{"openDoorState":1}}`}
 			h := NewWeb(path, s, f)
 			state := webRequest(h, ctx, "status", "", nil, "")
@@ -571,30 +751,23 @@ func TestReadOnlySession(t *testing.T) {
 				t.Fatal("read-only session did not issue a cookie")
 			}
 			cookie, view := state.Result().Cookies()[0], state.Header().Get("X-Qinlin-View")
-			if w := webRequest(h, ctx, "logout", "{}", cookie, view); w.Code != 403 || !strings.Contains(w.Body.String(), "session_read_only") {
+			if w := webRequest(h, ctx, "logout", "{}", cookie, view); w.Code != 500 || !strings.Contains(w.Body.String(), "save_failed") || len(w.Result().Cookies()) != 0 {
 				t.Errorf("logout: %d %s", w.Code, w.Body)
 			}
 			if w := webRequest(h, ctx, "open", input, cookie, view); w.Code != 200 || f.opens != 1 {
 				t.Fatal("read-only session lost door access")
 			}
-			expired := float64(1)
-			s.Expiry = &expired
-			// 将任何上游调用标为失败，确保只读检查发生在发送请求之前。
-			h = NewWeb(path, s, transportFunc(func(*http.Request) (*http.Response, error) {
-				t.Error("read-only login reached upstream")
-				return response("null")
-			}))
-			if w := webRequest(h, ctx, "status", "", nil, ""); !strings.Contains(w.Body.String(), `"readOnly":true`) {
-				t.Error("missing read-only status")
-			}
-			for route, body := range map[string]string{"sms": smsBody, "login": loginBody} {
-				w := webRequest(h, ctx, route, body, nil, "")
-				if w.Code != 403 || !strings.Contains(w.Body.String(), "session_read_only") || len(w.Result().Cookies()) != 0 {
-					t.Errorf("%s: %d %s", route, w.Code, w.Body)
-				}
-			}
 			if data, err := os.ReadFile(path); err != nil || string(data) != original {
 				t.Error("read-only session was changed")
+			}
+			if err := os.Chmod(path, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if w := webRequest(h, ctx, "logout", "{}", cookie, view); w.Code != 200 {
+				t.Fatalf("retry logout: %d %s", w.Code, w.Body)
+			}
+			if saved, err := ReadSession(path); err != nil || saved != (Session{DeviceID: s.DeviceID}) {
+				t.Fatal("logout did not persist after write access was restored")
 			}
 		})
 	}

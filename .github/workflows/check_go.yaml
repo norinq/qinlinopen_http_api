@@ -63,19 +63,20 @@ jobs:
           tags: qinlin:ci
       - name: Check container startup with an expired test session
         run: |
+          docker image inspect qinlin:ci --format '{{json .Config.Env}}' | jq -e 'index("HTTP_PORT=80") != null'
           session="$RUNNER_TEMP/session.json"
           printf '%s\n' '{"deviceId":"test","sessionId":"test","expireTime_ms":1}' > "$session"
           chmod 644 "$session"
-          docker run -d --name qinlin-ci --read-only \
-            -p 127.0.0.1:8080:8080 \
+          docker run -d --name qinlin-ci --read-only --env HTTP_PORT= \
+            -p 127.0.0.1::80 \
             --mount "type=bind,src=$session,dst=/app/session.json,readonly" qinlin:ci
           trap 'docker logs qinlin-ci; docker stop -t 30 qinlin-ci' EXIT
-          base=http://127.0.0.1:8080
+          base="http://$(docker port qinlin-ci 80/tcp)"
           curl -fsS --retry 5 --retry-connrefused --max-time 5 -o /dev/null "$base/"
           curl -fsS --max-time 5 -o /dev/null "$base/assets/login.css"
           curl -fsS --max-time 5 "$base/assets/login.js" | grep -Fq 'fetch("api/"'
           curl -fsS --max-time 5 -H 'X-Qinlin-Web: 1' "$base/api/status" |
-            jq -e '.active == false and .readOnly == true'
+            jq -e '.active == false and .authorized == false and .readOnly == false'
           test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$base/doors")" = 404
           status=$(curl -sS --max-time 5 \
             -o "$RUNNER_TEMP/response.json" -w '%{http_code}' \

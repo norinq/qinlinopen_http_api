@@ -48,7 +48,7 @@ type openResponse struct {
 type statusResponse struct {
 	Active     bool `json:"active"`
 	Authorized bool `json:"authorized"`
-	ReadOnly   bool `json:"readOnly"`
+	ReadOnly   bool `json:"readOnly"` // 兼容旧客户端，服务不再预判写权限，始终为 false。
 }
 
 type requestLog struct {
@@ -411,7 +411,7 @@ func (b *apiServer) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		if active {
 			b.cookie(w, r)
 		}
-		reply(w, 200, statusResponse{Active: active, Authorized: active, ReadOnly: b.sessions.readOnly})
+		reply(w, 200, statusResponse{Active: active, Authorized: active})
 		return
 	case "POST /api/login", "POST /api/sms", "POST /api/logout":
 	default:
@@ -446,16 +446,8 @@ func (b *apiServer) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		if !b.currentView(w, r) {
 			return
 		}
-		if b.sessions.readOnly {
-			webError(w, 403, "session_read_only")
-			return
-		}
 		s = b.sessions.guestSession()
 	default:
-		if b.sessions.readOnly {
-			webError(w, 403, "session_read_only")
-			return
-		}
 		if b.sessions.current.active() {
 			webError(w, 409, "already_active")
 			return
@@ -511,6 +503,7 @@ func (b *apiServer) sessionAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	defer b.mu.Unlock()
 	if err := b.sessions.replace(s); err != nil {
+		authLog.reason = "save_failed file=session.json cause=" + strconv.Quote(err.Error())
 		webError(w, 500, "save_failed")
 		return
 	}

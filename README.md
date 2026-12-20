@@ -22,13 +22,17 @@ export QINLIN_UID="$(id -u)" QINLIN_GID="$(id -g)"
 docker compose -f docker/docker-compose-web.yml up -d --pull always
 ```
 
-打开 [门禁网页](http://127.0.0.1:8080/)，首次使用手机号和短信验证码登录。服务自动复用 `config/session.json`，会话过期后在网页重新登录。
+本机直接运行时打开 [门禁网页（8080）](http://127.0.0.1:8080/)，使用 Docker Compose 时打开 [门禁网页（80）](http://127.0.0.1:80/)。两种方式都可在启动前设置 `HTTP_PORT` 覆盖默认端口，例如 `export HTTP_PORT=18081`。
+
+首次使用手机号和短信验证码登录。服务自动复用 `config/session.json`，会话过期后在网页重新登录。
 
 ## 反向代理
 
 远程访问请用 [HTTPS 反向代理限制访问](docs/codex/DESIGN.md#反向代理与访问控制)。例如，将 `/home/entry/` 映射到后端 `/`，保留两端末尾的 `/`。网页资源、API 和 Cookie 自动跟随入口路径，无需配置 `proxy_cookie_path`。此时门禁列表地址为 `/home/entry/api/doors`。
 
 ## 调用 API
+
+以下示例使用本机默认端口 `8080`。使用 Docker Compose 时将端口改为 `80`，已设置 `HTTP_PORT` 时使用对应端口。
 
 先查询门禁列表。
 

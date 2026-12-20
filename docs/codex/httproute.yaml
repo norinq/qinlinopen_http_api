@@ -1,0 +1,33 @@
+# 仅用于已配置访问控制的 HTTPS 网关。两处前缀须一致，末尾不加斜杠。
+# Gateway、HTTPRoute 和 Service 默认位于同一命名空间。
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: qinlinopen
+spec:
+  parentRefs:
+    - name: main-gateway
+      sectionName: https
+    - name: main-gateway
+      sectionName: https-ip
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /home/REPLACE_WITH_RANDOM_TOKEN
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - name: X-Forwarded-Prefix
+                value: /home/REPLACE_WITH_RANDOM_TOKEN
+              - name: X-Forwarded-Proto
+                value: https
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+      backendRefs:
+        - name: qinlinopen
+          port: 80

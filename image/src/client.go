@@ -209,33 +209,24 @@ func foldSessionRune(r rune) rune {
 // ReadSession 校验并读取普通会话文件，拒绝重复字段及无效标识。
 // 文件不存在时仅在内存中生成设备标识，首次成功保存时才写入磁盘。
 func ReadSession(path string) (Session, error) {
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
+	f, _, err := openSessionFile(path, os.O_RDONLY)
+	if err != nil {
+		return Session{}, err
+	}
+	if f == nil {
 		var id [16]byte
-		if _, err = rand.Read(id[:]); err != nil {
+		if _, err := rand.Read(id[:]); err != nil {
 			return Session{}, err
 		}
 		id[6] = id[6]&15 | 64
 		id[8] = id[8]&63 | 128
 		return Session{DeviceID: hex.EncodeToString(id[:])}, nil
 	}
-	invalid := errors.New("无法读取有效的普通会话文件")
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxSessionSize {
-		return Session{}, invalid
+	b, err := readSessionData(f)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return Session{}, err
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return Session{}, invalid
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil || !os.SameFile(info, opened) {
-		return Session{}, invalid
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxSessionSize+1))
-	if err != nil || len(b) > maxSessionSize {
-		return Session{}, invalid
-	}
+	invalid := errors.New("会话文件格式无效")
 	fields, ok := decode(b).(map[string]any)
 	if !ok {
 		return Session{}, invalid
@@ -277,69 +268,65 @@ func ReadSession(path string) (Session, error) {
 	return s, nil
 }
 
-// linuxMountID 读取已打开文件的 Linux 挂载 ID，用于区分设备号相同的绑定挂载。读取失败时返回空串。
-func linuxMountID(f *os.File) string {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", f.Fd()))
+// openSessionFile 按本次操作打开普通文件，返回核对后的文件身份。文件不存在时返回 nil。
+func openSessionFile(path string, flag int) (*os.File, os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, nil, nil
+	}
 	if err != nil {
-		return ""
+		return nil, nil, err
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if id, ok := strings.CutPrefix(line, "mnt_id:"); ok {
-			return strings.TrimSpace(id)
-		}
+	if !info.Mode().IsRegular() {
+		return nil, nil, errors.New("会话路径不是普通文件")
 	}
-	return ""
+	if info.Size() > maxSessionSize {
+		return nil, nil, errors.New("会话文件过大")
+	}
+	f, err := os.OpenFile(path, flag, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !os.SameFile(info, opened) {
+		f.Close()
+		return nil, nil, errors.New("会话文件已变更")
+	}
+	return f, opened, nil
 }
 
-// sessionReadOnly 在启动时检查会话文件的写权限，并尝试在同目录创建和删除临时文件。
-// Linux 无法原子替换单独挂载的文件。已有文件与临时文件的挂载 ID 不同或无法读取时按只读处理。
-func sessionReadOnly(path string) bool {
-	dir := filepath.Dir(path)
-	if info, err := os.Stat(dir); err != nil || info.Mode().Perm()&0222 == 0 {
-		return true
-	}
-	var sessionMount string
-	if info, err := os.Lstat(path); err == nil {
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0222 == 0 {
-			return true
-		}
-		f, err := os.OpenFile(path, os.O_WRONLY, 0)
-		if err != nil {
-			return true
-		}
-		if runtime.GOOS == "linux" {
-			sessionMount = linuxMountID(f)
-		}
-		if f.Close() != nil || (runtime.GOOS == "linux" && sessionMount == "") {
-			return true
-		}
-	} else if !os.IsNotExist(err) {
-		return true
-	}
-	f, err := os.CreateTemp(dir, ".session-*")
+// readSessionData 限制实际读取的字节数，防止文件在打开后继续增大。
+func readSessionData(f *os.File) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(f, maxSessionSize+1))
 	if err != nil {
-		return true
+		return nil, err
 	}
-	differentMount := sessionMount != "" && linuxMountID(f) != sessionMount
-	err = f.Close()
-	return os.Remove(f.Name()) != nil || err != nil || differentMount
+	if len(data) > maxSessionSize {
+		return nil, errors.New("会话文件过大")
+	}
+	return data, nil
 }
 
-// save 检查目标文件及写入大小，将新会话写入同目录临时文件，同步并关闭后再原子替换。
-func (s Session) save(path string) error {
-	if info, err := os.Lstat(path); err == nil {
-		if !info.Mode().IsRegular() {
-			return errors.New("会话路径不是普通文件")
-		}
-		if info.Mode().Perm()&0222 == 0 {
-			return errors.New("会话文件只读")
-		}
-		if info.Size() > maxSessionSize {
-			return errors.New("会话文件过大")
-		}
-	} else if !os.IsNotExist(err) {
+// writeSession 从头写入，完整写入后才截掉旧尾部，保留挂载文件的身份和权限。
+func writeSession(f *os.File, src io.Reader, size int64) error {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
+	if _, err := io.CopyN(f, src, size); err != nil {
+		return err
+	}
+	if err := f.Truncate(size); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// save 在系统临时目录暂存新会话，再原地写回，避免跨挂载重命名和在配置目录创建临时文件。
+func (s Session) save(path string) error {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -347,21 +334,87 @@ func (s Session) save(path string) error {
 	if len(data)+1 > maxSessionSize {
 		return errors.New("会话文件过大")
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".session-*")
+	tmp, err := os.CreateTemp("", ".session-*")
+	// scratch 或只读根文件系统可能没有可写的 /tmp。显式指定的 TMPDIR 始终优先。
+	if err != nil && runtime.GOOS == "linux" && os.Getenv("TMPDIR") == "" {
+		tmp, err = os.CreateTemp("/dev/shm", ".session-*")
+	}
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(append(data, '\n'))
-	if err == nil {
-		err = f.Sync()
+	// Linux 可在写入凭据前删除临时文件名，异常退出后也不会留下会话副本。
+	if runtime.GOOS == "linux" {
+		if err := os.Remove(tmp.Name()); err != nil {
+			tmp.Close()
+			return err
+		}
+	} else {
+		defer os.Remove(tmp.Name())
 	}
-	if closeErr := f.Close(); err != nil {
+	defer tmp.Close()
+	data = append(data, '\n')
+	if _, err := tmp.Write(data); err != nil {
 		return err
-	} else if closeErr != nil {
-		return closeErr
 	}
-	return os.Rename(f.Name(), path)
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	size := int64(len(data))
+	return updateSessionFile(path, io.NewSectionReader(tmp, 0, size), size)
+}
+
+// updateSessionFile 首次保存时独占创建文件。已有文件原地更新，写回失败时尽量恢复原内容。
+func updateSessionFile(path string, src io.Reader, size int64) error {
+	f, info, err := openSessionFile(path, os.O_RDWR)
+	if err != nil {
+		return err
+	}
+	if f == nil {
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		created, err := f.Stat()
+		if err == nil {
+			err = writeSession(f, src, size)
+		}
+		if err = errors.Join(err, f.Close()); err != nil {
+			// 只清理本次创建的文件，避免误删已被其他进程替换的路径。
+			current, _ := os.Lstat(path)
+			if os.SameFile(created, current) {
+				err = errors.Join(err, os.Remove(path))
+			}
+		}
+		return err
+	}
+	original, err := readSessionData(f)
+	if err != nil {
+		f.Close()
+		return err
+	}
+	if err = writeSession(f, src, size); err != nil {
+		return errors.Join(err, writeSession(f, bytes.NewReader(original), int64(len(original))), f.Close())
+	}
+	if err = f.Close(); err != nil {
+		return errors.Join(err, restoreSessionFile(path, info, original))
+	}
+	return nil
+}
+
+// restoreSessionFile 处理关闭时才报告的写入错误，只尝试恢复本次更新的文件。
+func restoreSessionFile(path string, info os.FileInfo, original []byte) error {
+	f, current, err := openSessionFile(path, os.O_WRONLY)
+	if err != nil {
+		return err
+	}
+	if f == nil {
+		return os.ErrNotExist
+	}
+	if !os.SameFile(info, current) {
+		f.Close()
+		return errors.New("会话文件已变更")
+	}
+	return errors.Join(writeSession(f, bytes.NewReader(original), int64(len(original))), f.Close())
 }
 
 // LoadSession 准备会话目录并读取本地会话。
@@ -1071,7 +1124,6 @@ func loginID(data any) string {
 // sessionManager 管理当前亲邻会话和待验证的短信凭据，调用方串行处理登录变更。
 type sessionManager struct {
 	path           string
-	readOnly       bool
 	current        *client
 	phone          string
 	challenge      string
@@ -1080,9 +1132,9 @@ type sessionManager struct {
 	attempts       int
 }
 
-// newSessionManager 启动时检查会话存储权限，并建立首个客户端。
+// newSessionManager 用启动时读到的会话建立首个客户端。
 func newSessionManager(path string, s Session, transport http.RoundTripper) *sessionManager {
-	return &sessionManager{path: path, readOnly: sessionReadOnly(path), current: newClient(s, transport)}
+	return &sessionManager{path: path, current: newClient(s, transport)}
 }
 
 // guestSession 在退出、申请短信和登录时仅保留设备标识。

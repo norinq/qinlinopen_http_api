@@ -114,33 +114,39 @@ func TestDoorLabels(t *testing.T) {
 	}
 }
 
-// TestReadOnlyPage 验证只读页面隐藏登录和退出入口，保留开门功能，并能切回可写登录页面。
-func TestReadOnlyPage(t *testing.T) {
+// TestSessionSaveErrorPage 验证保存失败时提示原因，保留当前登录表单或门禁面板。
+func TestSessionSaveErrorPage(t *testing.T) {
 	const fixture = `
-	let state = {readOnly:true,active:false,authorized:false};
-	// 模拟成功响应，让异步 json 方法返回当前测试状态或门禁数据。
-	const response = data => ({ok:true, headers:new Headers(), json:async () => data});
-	// 为页面提供可切换的授权状态和一扇模拟门禁。
+	let active = false;
+	const response = data => ({ok:!data.error, headers:new Headers(), json:async () => data});
+	// 模拟登录和退出真正保存时才失败。
 	window.fetch = async path => {
-	  if (path === "api/status") return response(state);
+	  if (path === "api/status") return response({active, authorized:active});
 	  if (path === "api/doors") return response({doors:[{communityId:"1",doorControlId:"2"}]});
+	  if (path === "api/login" || path === "api/logout") return response({error:"save_failed"});
 	  throw new Error("Unexpected request");
 	};
-	// 等首次状态查询结束，再依次模拟有效会话和恢复可写的页面状态。
+	window.confirm = () => true;
 	window.addEventListener("pageshow", () => setTimeout(async () => {
-	  // 按元素 ID 读取对应控件的隐藏状态。
-	  const hidden = id => document.getElementById(id).hidden;
-	  if (!hidden("login") || hidden("retry") || !document.getElementById("title").textContent.includes("只读")) return;
-	  state.active = true;
+	  if ($("login").hidden) return;
+	  $("phone").value = "13000000000";
+	  $("code").value = "012345";
+	  $("login").requestSubmit();
+	  await new Promise(resolve => setTimeout(resolve, 0));
+	  if ($("login").hidden || $("code").value || $("phone").value !== "13000000000" ||
+	      !$("message").textContent.includes("session.json") || !$("message").textContent.includes("重新获取验证码")) return;
+	  active = true;
 	  await run(status);
-	  if (document.getElementById("unlock")) return;
-	  if (hidden("panel") || !hidden("logout") || document.getElementById("open").disabled) return;
-	  state = {readOnly:false,active:false,authorized:false};
-	  await run(status);
-	  if (!hidden("login")) document.body.textContent = "read-only checks passed";
+	  if ($("panel").hidden || $("logout").hidden || $("open").disabled) return;
+	  $("logout").click();
+	  await new Promise(resolve => setTimeout(resolve, 0));
+	  if (!$("panel").hidden && !$("logout").disabled && !$("open").disabled &&
+	      $("message").textContent.includes("session.json") && $("message").textContent.includes("仍处于登录状态")) {
+	    document.body.textContent = "save failure checks passed";
+	  }
 	}, 0));`
-	if dom := browserPage(t, "/", fixture); !strings.Contains(dom, "<body>read-only checks passed</body>") {
-		t.Fatalf("unexpected read-only page: %s", dom)
+	if dom := browserPage(t, "/", fixture); !strings.Contains(dom, "<body>save failure checks passed</body>") {
+		t.Fatalf("unexpected save failure page: %s", dom)
 	}
 }
 

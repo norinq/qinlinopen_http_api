@@ -10,14 +10,12 @@ const errors = {
   wait: "发送过于频繁，请稍后再试。",
   invalid_code: "请在申请短信的浏览器中验证，超时或多次失败请重新获取。",
   login_failed: "登录失败，请核对验证码或稍后再试。",
-  save_failed: "会话保存失败，请检查服务目录的写入权限。",
-  session_read_only: "请联系管理员更新会话，或改用可写的会话目录并重启服务。",
+  save_failed: "无法保存 session.json，请检查服务日志。",
   upstream_error: "亲邻服务暂时不可用，请稍后重试。",
   open_in_progress: "已有开门请求正在处理。",
   door_not_found: "门禁已变更，请刷新列表。",
 };
 let sessionView = "";
-let readOnly = false;
 let selectedDoor = null;
 let busy = false, doors = [], resendAt = 0;
 let resendTimer;
@@ -108,14 +106,9 @@ async function list() {
   $("hint").textContent = !doors.length ? "当前账号暂无可用门禁。" :
     previous && !retained ? "原门禁已不在列表中，已选中第一项。" : "";
 }
-// 清除当前视图标识，根据服务端的只读状态显示登录表单或只读提示。
+// 清除当前视图标识，显示登录表单。
 function signin() {
   sessionView = "";
-  if (readOnly) {
-    view("", "会话只读，无法重新登录", errors.session_read_only);
-    $("retry").hidden = false;
-    return;
-  }
   view("login","手机号登录","使用亲邻账号绑定的手机号获取验证码。");
 }
 // 同步服务端会话，选择登录或门禁面板。
@@ -123,8 +116,6 @@ async function status() {
   const previousView = sessionView;
   view("checking", "正在检查登录状态", "");
   const state = await api("status");
-  readOnly = state.readOnly === true;
-  $("logout").hidden = readOnly;
   if (!state.active) signin();
   else {
     // 仅在同一登录实例内恢复选择，列表刷新时再按原始编号核对。
@@ -141,12 +132,12 @@ async function run(task) {
   try {
     await task();
   } catch (e) {
-    if (e.message === "session_read_only") {
-      view("", "会话只读", errors.session_read_only);
-      $("retry").hidden = false;
-    } else if (e.message === "session_expired") {
+    if (e.message === "session_expired") {
       signin();
-      if (!readOnly) message("登录已过期，请重新登录。",true);
+      message("登录已过期，请重新登录。",true);
+    } else if (e.message === "save_failed") {
+      if (!$("login").hidden) $("code").value = "";
+      message(errors.save_failed + ($("login").hidden ? "当前仍处于登录状态。" : "修复后请重新获取验证码。"),true);
     } else if (["unauthorized","already_active","session_changed"].includes(e.message)) {
       view("", "登录状态已变化", "请重新加载页面。");
       $("retry").hidden = false;
